@@ -9,11 +9,89 @@ use alter_bridge_protocol::Author;
 use serde::Deserialize;
 
 /// Identifies a native integration only within this CLI process.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Provider {
     Claude,
     Codex,
     OpenCode,
+}
+
+impl Provider {
+    /// Providers whose native setup the CLI manages with skills, hooks, and an MCP entry.
+    pub(crate) const MANAGED: [Provider; 2] = [Provider::Codex, Provider::Claude];
+
+    /// Returns the provider's command-line name.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Provider::Claude => "claude",
+            Provider::Codex => "codex",
+            Provider::OpenCode => "opencode",
+        }
+    }
+
+    /// Returns the environment variable that overrides a managed provider's configuration root.
+    pub(crate) fn root_env(self) -> Option<&'static str> {
+        match self {
+            Provider::Codex => Some("CODEX_HOME"),
+            Provider::Claude => Some("CLAUDE_CONFIG_DIR"),
+            Provider::OpenCode => None,
+        }
+    }
+
+    /// Returns the managed native setup file layout; OpenCode has none.
+    pub(crate) fn layout(self, home: &Path) -> Option<Layout> {
+        let default = match self {
+            Provider::Codex => ".codex",
+            Provider::Claude => ".claude",
+            Provider::OpenCode => return None,
+        };
+        let overridden = std::env::var_os(self.root_env()?).map(PathBuf::from);
+        let root = overridden.clone().unwrap_or_else(|| home.join(default));
+
+        Some(match self {
+            Provider::Codex => Layout {
+                skill_root: home.join(".agents"),
+                hooks: root.join("hooks.json"),
+                mcp: root.join("config.toml"),
+                root,
+            },
+            _ => Layout {
+                skill_root: root.clone(),
+                hooks: root.join("settings.json"),
+                mcp: overridden.map_or_else(
+                    || home.join(".claude.json"),
+                    |root| root.join(".claude.json"),
+                ),
+                root,
+            },
+        })
+    }
+}
+
+impl std::str::FromStr for Provider {
+    type Err = ();
+
+    /// Parses a provider command-line name; callers narrow the accepted set themselves.
+    fn from_str(value: &str) -> Result<Self, ()> {
+        match value {
+            "claude" => Ok(Provider::Claude),
+            "codex" => Ok(Provider::Codex),
+            "opencode" => Ok(Provider::OpenCode),
+            _ => Err(()),
+        }
+    }
+}
+
+/// File locations of one managed provider's native setup.
+pub(crate) struct Layout {
+    /// Provider configuration root.
+    pub root: PathBuf,
+    /// Directory that holds the `skills/` tree.
+    pub skill_root: PathBuf,
+    /// User hooks file.
+    pub hooks: PathBuf,
+    /// User MCP configuration file.
+    pub mcp: PathBuf,
 }
 
 /// One chat recorded by its provider.
@@ -193,15 +271,11 @@ fn find_claude_socket(home: &Path, id: &str) -> Result<Option<PathBuf>, String> 
     }
 }
 
-/// Runs a read-only query through the `sqlite3` CLI for session IDs and names.
-fn query_sqlite(database: &Path, query: &str) -> Result<Vec<Session>, String> {
-    #[derive(Deserialize)]
-    struct Row {
-        id: String,
-        #[serde(default)]
-        name: Option<String>,
-    }
-
+/// Runs one select-only query through the `sqlite3` CLI and decodes its JSON rows.
+fn sqlite_rows<T: serde::de::DeserializeOwned>(
+    database: &Path,
+    query: &str,
+) -> Result<Vec<T>, String> {
     if !database.is_file() {
         return Err(format!("session: no database at {}", database.display()));
     }
@@ -216,10 +290,20 @@ fn query_sqlite(database: &Path, query: &str) -> Result<Vec<Session>, String> {
         return Ok(Vec::new());
     }
 
-    let rows: Vec<Row> = serde_json::from_slice(&stdout)
-        .map_err(|error| format!("session: unexpected sqlite3 output: {error}"))?;
+    serde_json::from_slice(&stdout)
+        .map_err(|error| format!("session: unexpected sqlite3 output: {error}"))
+}
 
-    Ok(rows
+/// Runs a read-only query through the `sqlite3` CLI for session IDs and names.
+fn query_sqlite(database: &Path, query: &str) -> Result<Vec<Session>, String> {
+    #[derive(Deserialize)]
+    struct Row {
+        id: String,
+        #[serde(default)]
+        name: Option<String>,
+    }
+
+    Ok(sqlite_rows::<Row>(database, query)?
         .into_iter()
         .map(|row| Session {
             id: row.id,
@@ -275,26 +359,9 @@ pub(crate) fn codex_origins(home: &Path, ids: &[String]) -> Result<Vec<CodexOrig
         return Ok(Vec::new());
     }
 
-    let database = codex_state_db(home);
-    if !database.is_file() {
-        return Err(format!("session: no database at {}", database.display()));
-    }
-
-    // macOS /usr/bin/sqlite3 cannot open this WAL database read-only; -safe plus select-only queries stand in.
-    let path = database.to_string_lossy();
     let query = format!("select id, originator, rollout_path from threads where id in ({ids})");
-    let stdout = output_of(
-        Command::new("sqlite3").args(["-json", "-safe", &path, &query]),
-        "sqlite3",
-    )?;
-    if stdout.trim_ascii().is_empty() {
-        return Ok(Vec::new());
-    }
 
-    let rows: Vec<Row> = serde_json::from_slice(&stdout)
-        .map_err(|error| format!("session: unexpected sqlite3 output: {error}"))?;
-
-    Ok(rows
+    Ok(sqlite_rows::<Row>(&codex_state_db(home), &query)?
         .into_iter()
         .map(|row| CodexOrigin {
             id: row.id,
@@ -628,10 +695,7 @@ pub(crate) fn active(home: &Path) -> (Vec<Author>, Vec<String>) {
         Vec::new()
     }));
     for author in &mut active {
-        if author.name.is_empty()
-            || author.name.len() > 128
-            || author.name.chars().any(char::is_control)
-        {
+        if !alter_bridge_protocol::is_valid_name(&author.name) {
             author.name = author.id.clone();
         }
     }

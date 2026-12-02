@@ -6,7 +6,7 @@ use std::process::Command;
 
 use serde_json::json;
 
-use crate::{Exit, config, setup};
+use crate::{Exit, config, session::Provider, setup};
 
 const MCP_USAGE: &str = "usage: alter-bridge mcp headers --url <expected-broker-url>\n       alter-bridge mcp codex|claude [provider args...]\n";
 
@@ -31,11 +31,14 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             );
             Ok(())
         }
-        [provider, tail @ ..] if provider == "codex" || provider == "claude" => {
-            setup::verify_managed_entry(provider, home).map_err(Exit::Failure)?;
-            let error = Command::new(provider).args(tail).exec();
-            Err(Exit::Failure(format!("cannot launch {provider}: {error}")))
-        }
+        [provider, tail @ ..] => match provider.parse::<Provider>() {
+            Ok(parsed) if Provider::MANAGED.contains(&parsed) => {
+                setup::verify_managed_entry(parsed, home).map_err(Exit::Failure)?;
+                let error = Command::new(provider).args(tail).exec();
+                Err(Exit::Failure(format!("cannot launch {provider}: {error}")))
+            }
+            _ => Err(Exit::Usage(MCP_USAGE.into())),
+        },
         _ => Err(Exit::Usage(MCP_USAGE.into())),
     }
 }

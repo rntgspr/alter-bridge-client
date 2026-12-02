@@ -168,7 +168,8 @@ impl Client {
             .call()
             .map_err(CallError::from)?;
 
-        read_response_with_limit::<Response>(response, 200, 1024 * 1024).map(|body| body.sessions)
+        read_response_with_limit::<Response>(response, 200, limits::DIRECTORY_RESPONSE_BYTES as u64)
+            .map(|body| body.sessions)
     }
 
     /// Reads the shared directory with the active device bearer and its explicit size ceiling.

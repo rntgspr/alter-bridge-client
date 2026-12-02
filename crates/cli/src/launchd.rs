@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::Exit;
+use crate::session::Provider;
 
 /// launchd label of the user daemon.
 pub(crate) const LABEL: &str = "com.rntgspr.alter-bridge";
@@ -34,8 +35,7 @@ fn service_target() -> String {
 
 /// Returns the current user's GUI launchd domain.
 fn domain() -> String {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
+    let uid = crate::config::uid();
 
     format!("gui/{uid}")
 }
@@ -95,8 +95,7 @@ fn require_owned(path: &Path, directory: bool) -> Result<(), Exit> {
             )));
         }
     };
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
+    let uid = crate::config::uid();
     let kind_ok = if directory {
         metadata.is_dir()
     } else {
@@ -150,7 +149,10 @@ fn require_managed_definition(plist: &Path) -> Result<bool, Exit> {
 fn provider_roots() -> Result<Vec<(&'static str, String)>, Exit> {
     let mut roots = Vec::new();
 
-    for name in ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+    for name in Provider::MANAGED
+        .iter()
+        .filter_map(|provider| provider.root_env())
+    {
         let Some(value) = std::env::var_os(name).filter(|value| !value.is_empty()) else {
             continue;
         };

@@ -25,7 +25,7 @@ const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 /// Peer silence after which the socket is no longer live.
-const READ_TIMEOUT: Duration = Duration::from_secs(240);
+const READ_TIMEOUT: Duration = Duration::from_secs(limits::PEER_SILENCE_SECS);
 
 /// Time each step of TCP connect, TLS, and the WebSocket upgrade may block.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -95,8 +95,7 @@ fn acquire_lock(home: &Path) -> Result<File, String> {
         .map_err(|error| format!("daemon: cannot create {}: {error}", directory.display()))?;
     let parent = std::fs::symlink_metadata(directory)
         .map_err(|_| "daemon: cannot inspect state directory")?;
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
+    let uid = crate::config::uid();
     if !parent.is_dir() || parent.uid() != uid || parent.permissions().mode() & 0o077 != 0 {
         return Err("daemon: state directory must be a private real directory".into());
     }
@@ -140,8 +139,7 @@ fn running_daemon(home: &Path) -> Option<(i32, String)> {
         .open(&path)
         .ok()?;
     let metadata = lock.metadata().ok()?;
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
+    let uid = crate::config::uid();
     if !metadata.is_file()
         || metadata.uid() != uid
         || metadata.nlink() != 1
@@ -743,8 +741,11 @@ fn advertisement(home: &Path, prior: &Config) -> Result<(Config, DaemonAdvertise
             .filter(|binding| crate::probe::is_probe(&binding.id))
             .cloned(),
     );
-    if sessions.len() > 1000 {
-        return Err("daemon: more than 1000 active identities cannot be advertised".into());
+    if sessions.len() > limits::ADVERTISED_SESSIONS {
+        return Err(format!(
+            "daemon: more than {} active identities cannot be advertised",
+            limits::ADVERTISED_SESSIONS
+        ));
     }
 
     let device_id = config.device_id.clone();

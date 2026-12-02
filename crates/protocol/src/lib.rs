@@ -51,6 +51,15 @@ pub mod limits {
     /// Failed pairing code attempts accepted per sliding minute, across all clients.
     pub const PAIRING_FAILURES_PER_MINUTE: usize = 5;
 
+    /// Most sessions in one daemon `advertise` frame.
+    pub const ADVERTISED_SESSIONS: usize = 1000;
+
+    /// Silence after which either WebSocket peer treats the connection as dead, in seconds.
+    pub const PEER_SILENCE_SECS: u64 = 240;
+
+    /// Longest device ID, in bytes.
+    pub const DEVICE_ID_BYTES: usize = 128;
+
     /// Checks the pairing code form: exactly six lowercase hexadecimal characters.
     pub fn is_pairing_code(value: &str) -> bool {
         value.len() == PAIRING_CODE_CHARS
@@ -62,7 +71,7 @@ pub mod limits {
     /// Validates a device label of lowercase alphanumeric segments separated by single hyphens.
     pub fn is_device_id(value: &str) -> bool {
         !value.is_empty()
-            && value.len() <= 128
+            && value.len() <= DEVICE_ID_BYTES
             && value.split('-').all(|segment| {
                 !segment.is_empty()
                     && segment
@@ -176,15 +185,26 @@ pub struct Author {
     pub name: String,
 }
 
-impl Author {
-    /// Validates opaque session ID and display-name lengths and rejects control characters.
+/// Checks a display name: 1 to `BINDING_NAME_BYTES` bytes without control characters.
+pub fn is_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= limits::BINDING_NAME_BYTES
+        && !name.chars().any(char::is_control)
+}
+
+impl Identity {
+    /// Checks an opaque session ID: 1 to `IDENTITY_ID_BYTES` bytes without control characters.
     pub fn is_valid(&self) -> bool {
         !self.id.is_empty()
             && self.id.len() <= limits::IDENTITY_ID_BYTES
             && !self.id.chars().any(char::is_control)
-            && !self.name.is_empty()
-            && self.name.len() <= limits::BINDING_NAME_BYTES
-            && !self.name.chars().any(char::is_control)
+    }
+}
+
+impl Author {
+    /// Validates opaque session ID and display-name lengths and rejects control characters.
+    pub fn is_valid(&self) -> bool {
+        self.identity().is_valid() && is_valid_name(&self.name)
     }
 
     /// Returns the identity key of the author, without the display name.
@@ -207,6 +227,14 @@ pub enum MessageType {
 }
 
 impl MessageType {
+    /// Every message type, in wire order.
+    pub const ALL: [MessageType; 4] = [
+        MessageType::Message,
+        MessageType::Question,
+        MessageType::Result,
+        MessageType::Ack,
+    ];
+
     /// Returns the wire spelling of the message type.
     pub fn as_str(self) -> &'static str {
         match self {

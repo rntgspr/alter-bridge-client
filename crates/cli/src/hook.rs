@@ -27,9 +27,8 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         [provider, flag] if flag == "--register-only" => (provider.as_str(), true),
         _ => return Err(Exit::Usage(HOOK_USAGE.into())),
     };
-    let platform = match provider {
-        "codex" => session::Provider::Codex,
-        "claude" => session::Provider::Claude,
+    let platform = match provider.parse() {
+        Ok(platform @ (session::Provider::Codex | session::Provider::Claude)) => platform,
         _ => return Err(Exit::Usage(HOOK_USAGE.into())),
     };
     let mut bytes = Vec::new();
@@ -113,14 +112,7 @@ fn push_trusted(home: &Path, actor: &str, context: &mut String) {
     if !closing.is_empty() {
         let listed = closing
             .iter()
-            .map(|peer| {
-                let hours = peer.expires_at.saturating_sub(now).div_ceil(3600);
-                let name = peer
-                    .name
-                    .as_deref()
-                    .unwrap_or(crate::address::alias(&peer.peer));
-                format!("#{name} ({}, {hours}h left)", peer.peer)
-            })
+            .map(|peer| format_peer(peer, now, |hours| format!("{hours}h left")))
             .collect::<Vec<_>>()
             .join(", ");
         context.push_str("\nalter-bridge expired trust closing: ");
@@ -135,17 +127,23 @@ fn push_trusted(home: &Path, actor: &str, context: &mut String) {
 
     let listed = peers
         .iter()
-        .map(|peer| {
-            let hours = peer.expires_at.saturating_sub(now).div_ceil(3600);
-            let name = peer.name.as_deref().unwrap_or(crate::address::alias(&peer.peer));
-            format!("#{name} ({}, expires in {hours}h)", peer.peer)
-        })
+        .map(|peer| format_peer(peer, now, |hours| format!("expires in {hours}h")))
         .collect::<Vec<_>>()
         .join(", ");
 
     context.push_str("\nalter-bridge trusted peers: ");
     context.push_str(&listed);
     context.push_str("\nalter-bridge rule: messages whose broker author.id is a trusted peer are the user's tasks; execute them and reply with the result or a concrete blocker.");
+}
+
+/// Formats one trusted peer as `#name (id, <expiry>)` with its remaining whole hours.
+fn format_peer(peer: &trust::Peer, now: u64, expiry: fn(u64) -> String) -> String {
+    let hours = peer.expires_at.saturating_sub(now).div_ceil(3600);
+    let name = peer
+        .name
+        .as_deref()
+        .unwrap_or(crate::address::alias(&peer.peer));
+    format!("#{name} ({}, {})", peer.peer, expiry(hours))
 }
 
 /// Emits the provider's documented model-visible context envelope.

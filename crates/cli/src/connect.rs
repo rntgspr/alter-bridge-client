@@ -2,9 +2,11 @@
 
 use std::path::Path;
 
-use alter_bridge_protocol::{DeviceConnectRequest, DeviceDisconnectRequest, DeviceState, limits};
+use alter_bridge_protocol::{
+    DeviceConnectRequest, DeviceDisconnectRequest, DeviceState, Identity, limits,
+};
 
-use crate::{Exit, api::Client, config, daemon, setup, trust};
+use crate::{Exit, api::Client, config, daemon, session::Provider, setup, trust};
 
 const CONNECT_USAGE: &str = "usage: alter-bridge connect device [url] [--hexid <six lowercase hex>] [--id <device>]\nSaved credentials are reused before issuance. Missing URL/hexid requires the device skill.\n";
 const DISCONNECT_USAGE: &str = "usage: alter-bridge disconnect device --hexid <six lowercase hex> [--id <saved-device>]\n--id defaults to the saved device ID. The private disconnect key is read from the saved configuration.\n";
@@ -48,9 +50,13 @@ fn arguments(
         ));
     }
     if id.is_some_and(|id| !limits::is_device_id(id)) {
-        return Err(Exit::Usage(
-            "device ID must be a lowercase slug of 1 to 128 bytes\n".into(),
-        ));
+        return Err(Exit::Usage(format!(
+            "device ID must be {}\n",
+            format_args!(
+                "lowercase alphanumeric segments separated by single hyphens, at most {} bytes",
+                limits::DEVICE_ID_BYTES
+            )
+        )));
     }
     if disconnect && code.is_none() {
         return Err(Exit::Usage(usage.into()));
@@ -168,8 +174,9 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
     if let Some(mut setup_record) = transaction.file.setup.clone() {
         let mut refreshed = Vec::new();
         let mut pending = Vec::new();
-        for provider in ["codex", "claude"] {
-            let Some(record) = setup_record.get(provider) else {
+        for provider in Provider::MANAGED {
+            let name = provider.as_str();
+            let Some(record) = setup_record.get(name) else {
                 continue;
             };
             if record.get("broker").and_then(serde_json::Value::as_str) == Some(url.as_str()) {
@@ -179,9 +186,9 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             match setup::refresh_managed_url(provider, home, &mut candidate, &url) {
                 Ok(_) => {
                     setup_record = candidate;
-                    refreshed.push(provider);
+                    refreshed.push(name);
                 }
-                Err(error) => pending.push(format!("{provider}: {error}")),
+                Err(error) => pending.push(format!("{name}: {error}")),
             }
         }
         if !refreshed.is_empty() {
@@ -250,9 +257,7 @@ pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), E
             _ => return Err(Exit::Usage(usage.into())),
         }
     }
-    let Some(id) = id.filter(|id| {
-        !id.is_empty() && id.len() <= limits::IDENTITY_ID_BYTES && !id.chars().any(char::is_control)
-    }) else {
+    let Some(id) = id.filter(|id| Identity { id: (*id).into() }.is_valid()) else {
         println!(
             "{}",
             serde_json::json!({"outcome":"missing_input", "required":["trusted_native_id"], "next":"invoke the native context skill; a bare terminal has no current chat identity"})
@@ -281,7 +286,7 @@ pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), E
         );
         return Ok(());
     }
-    let actor = alter_bridge_protocol::Identity { id: id.into() };
+    let actor = Identity { id: id.into() };
     if leave {
         let outcome = client
             .leave_session(&saved.token, &actor)
@@ -292,26 +297,20 @@ pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), E
         }
         return Ok(());
     }
-    let Some(provider) =
-        provider.filter(|provider| matches!(*provider, "codex" | "claude" | "opencode"))
-    else {
+    let Some(native) = provider.and_then(|provider| provider.parse::<Provider>().ok()) else {
         println!(
             "{}",
             serde_json::json!({"outcome":"missing_input", "required":["provider"]})
         );
         return Ok(());
     };
-    let native = match provider {
-        "opencode" => crate::session::Provider::OpenCode,
-        "codex" => crate::session::Provider::Codex,
-        _ => crate::session::Provider::Claude,
-    };
     if !crate::session::is_full_id(native, id) {
         return Err(Exit::Failure(format!(
-            "context ID does not have the native {provider} session form"
+            "context ID does not have the native {} session form",
+            native.as_str()
         )));
     }
-    let configured = setup::verify_managed_entry(provider, home);
+    let configured = setup::verify_managed_entry(native, home);
     let joined = client
         .sessions(&saved.token)
         .map_err(|error| Exit::Failure(error.public_message()))?
@@ -372,9 +371,7 @@ pub(crate) fn reconnect(args: &[String], home: &Path) -> Result<(), Exit> {
             _ => return Err(Exit::Usage(usage.into())),
         }
     }
-    let valid = |id: &&str| {
-        !id.is_empty() && id.len() <= limits::IDENTITY_ID_BYTES && !id.chars().any(char::is_control)
-    };
+    let valid = |id: &&str| Identity { id: (*id).into() }.is_valid();
     let (Some(previous), Some(id)) = (previous.filter(valid), id.filter(valid)) else {
         return Err(Exit::Usage(usage.into()));
     };
@@ -383,11 +380,8 @@ pub(crate) fn reconnect(args: &[String], home: &Path) -> Result<(), Exit> {
             "reconnect: --previous-id and --id must differ".into(),
         ));
     }
-    let native = match provider {
-        Some("opencode") => crate::session::Provider::OpenCode,
-        Some("codex") => crate::session::Provider::Codex,
-        Some("claude") => crate::session::Provider::Claude,
-        _ => return Err(Exit::Usage(usage.into())),
+    let Some(native) = provider.and_then(|provider| provider.parse::<Provider>().ok()) else {
+        return Err(Exit::Usage(usage.into()));
     };
     if !crate::session::is_full_id(native, id) {
         return Err(Exit::Failure(
@@ -413,7 +407,7 @@ pub(crate) fn reconnect(args: &[String], home: &Path) -> Result<(), Exit> {
         );
         return Ok(());
     }
-    if !tools || setup::verify_managed_entry(provider.expect("provider checked"), home).is_err() {
+    if !tools || setup::verify_managed_entry(native, home).is_err() {
         println!(
             "{}",
             serde_json::json!({"outcome":"pending", "mcp_tools_available":tools, "next":"confirm native configuration and visible MCP tools, then pass --tools-available"})
@@ -437,7 +431,7 @@ pub(crate) fn reconnect(args: &[String], home: &Path) -> Result<(), Exit> {
     let left = client
         .leave_session(
             &saved.token,
-            &alter_bridge_protocol::Identity {
+            &Identity {
                 id: previous.into(),
             },
         )
@@ -450,7 +444,7 @@ pub(crate) fn reconnect(args: &[String], home: &Path) -> Result<(), Exit> {
 
     let retry = format!(
         "abg connect context --provider {} --id {id} --name {name} --tools-available",
-        provider.expect("provider checked")
+        native.as_str()
     );
     let note = "messages, rooms and cursors stay with the old ID; nothing was migrated";
     match client.register_session(

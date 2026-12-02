@@ -12,7 +12,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use toml_edit::DocumentMut;
 
-use crate::{api, config, daemon, setup, Exit};
+use crate::session::{Layout, Provider};
+use crate::{api, config, daemon, launchd, setup, Exit};
 
 const MAX_PROVIDER_BYTES: u64 = 1024 * 1024;
 const PROBE_BUDGET: Duration = Duration::from_secs(4);
@@ -35,8 +36,7 @@ fn read_file(path: &Path) -> Result<Option<Vec<u8>>, ()> {
         Err(_) => return Err(()),
     };
     let metadata = file.metadata().map_err(|_| ())?;
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
+    let uid = crate::config::uid();
     if !metadata.is_file()
         || metadata.uid() != uid
         || metadata.nlink() != 1
@@ -63,8 +63,7 @@ fn delivery_counts(home: &Path) -> Option<(usize, usize)> {
         .open(path)
         .ok()?;
     let metadata = file.metadata().ok()?;
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
+    let uid = crate::config::uid();
     if !metadata.is_file()
         || metadata.uid() != uid
         || metadata.nlink() != 1
@@ -188,39 +187,20 @@ fn inspect_binary(attention: &mut bool) {
 
 /// Reports provider-owned files and definitions without claiming native execution.
 fn inspect_provider(
-    provider: &str,
+    native: Provider,
     home: &Path,
     broker: Option<&str>,
     setup_record: Option<&Value>,
     attention: &mut bool,
 ) {
-    let root = if provider == "codex" {
-        std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".codex"))
-    } else {
-        std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".claude"))
-    };
-    let skill_root = if provider == "codex" {
-        home.join(".agents")
-    } else {
-        root.clone()
-    };
-    let hooks = root.join(if provider == "codex" {
-        "hooks.json"
-    } else {
-        "settings.json"
-    });
-    let mcp = if provider == "codex" {
-        root.join("config.toml")
-    } else if std::env::var_os("CLAUDE_CONFIG_DIR").is_some() {
-        root.join(".claude.json")
-    } else {
-        home.join(".claude.json")
-    };
-    let repair = if provider == "codex" {
+    let provider = native.as_str();
+    let Layout {
+        skill_root,
+        hooks,
+        mcp,
+        ..
+    } = native.layout(home).expect("managed provider has a layout");
+    let repair = if native == Provider::Codex {
         "alter-bridge config codex; reopen Codex"
     } else {
         "alter-bridge config claude; reopen Claude"
@@ -249,44 +229,28 @@ fn inspect_provider(
         .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
         .filter(Value::is_object);
     let mcp_bytes = mcp_state.as_ref().ok().and_then(Option::as_deref);
-    let codex_document = if provider == "codex" {
+    let codex_document = if native == Provider::Codex {
         mcp_bytes
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .and_then(|text| text.parse::<DocumentMut>().ok())
     } else {
         None
     };
-    let claude_mcp = if provider == "claude" {
+    let claude_mcp = if native == Provider::Claude {
         mcp_bytes
             .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
             .filter(Value::is_object)
     } else {
         None
     };
-    let legacy_plugin = if provider == "codex" {
+    let legacy_plugin = if native == Provider::Codex {
         codex_document
             .as_ref()
-            .and_then(|doc| doc.get("plugins"))
-            .and_then(|item| item.as_table_like())
-            .is_some_and(|entries| {
-                entries.iter().any(|(name, item)| {
-                    name.contains("alter-bridge")
-                        && item
-                            .get("enabled")
-                            .and_then(|value| value.as_bool())
-                            .unwrap_or(true)
-                })
-            })
+            .is_some_and(setup::codex_plugin_enabled)
     } else {
         hook_value
             .as_ref()
-            .and_then(|value| value.get("enabledPlugins"))
-            .and_then(Value::as_object)
-            .is_some_and(|plugins| {
-                plugins
-                    .iter()
-                    .any(|(name, enabled)| name.contains("alter-bridge") && enabled == true)
-            })
+            .is_some_and(setup::claude_plugin_enabled)
     };
     let bridge_hook = hook_value
         .as_ref()
@@ -300,16 +264,7 @@ fn inspect_provider(
         .flatten()
         .filter_map(|handler| handler.get("command").and_then(Value::as_str))
         .any(|command| command.contains("alter-bridge"));
-    let bridge_mcp = codex_document.as_ref().is_some_and(|doc| {
-        doc.get("mcp_servers")
-            .and_then(|servers| servers.get("alter-bridge"))
-            .is_some()
-    }) || claude_mcp.as_ref().is_some_and(|value| {
-        value
-            .get("mcpServers")
-            .and_then(|servers| servers.get("alter-bridge"))
-            .is_some()
-    });
+    let bridge_mcp = mcp_bytes.is_some_and(|bytes| setup::has_mcp_entry(native, bytes));
     if setup_record.is_none()
         && skill_states.iter().all(|state| matches!(state, Ok(None)))
         && !legacy_plugin
@@ -425,7 +380,7 @@ fn inspect_provider(
         finding("attention", &label, "no native setup record", repair);
     }
     let label = format!("{provider} MCP");
-    if broker.is_some() && setup::verify_managed_entry(provider, home).is_ok() {
+    if broker.is_some() && setup::verify_managed_entry(native, home).is_ok() {
         finding(
             "ok",
             &label,
@@ -443,13 +398,8 @@ fn inspect_provider(
     }
     let label = format!("{provider} hooks");
     if let Some(value) = &hook_value {
-        let mut valid = hook_bytes.is_some_and(|bytes| setup::verify_hooks(provider, bytes));
-        if provider == "claude"
-            && (value.get("disableAllHooks").and_then(Value::as_bool) == Some(true)
-                || value.get("allowManagedHooksOnly").and_then(Value::as_bool) == Some(true))
-        {
-            valid = false;
-        }
+        let valid = hook_bytes.is_some_and(|bytes| setup::verify_hooks(native, bytes))
+            && !(native == Provider::Claude && setup::claude_hooks_blocked(value));
         if valid {
             finding(
                 "ok",
@@ -466,7 +416,7 @@ fn inspect_provider(
                 repair,
             );
         }
-        if provider == "claude" && legacy_plugin {
+        if native == Provider::Claude && legacy_plugin {
             *attention = true;
             finding(
                 "attention",
@@ -484,32 +434,24 @@ fn inspect_provider(
             repair,
         );
     }
-    if provider == "codex" {
-        if let Some(doc) = codex_document {
-            if legacy_plugin {
-                *attention = true;
-                finding(
-                    "attention",
-                    "codex legacy plugin",
-                    "enabled duplicate handler",
-                    "disable the legacy alter-bridge plugin in Codex config",
-                );
-            }
-            if crate::setup::has_inline_codex_hooks(&doc)
-                || doc
-                    .get("features")
-                    .and_then(|item| item.get("hooks"))
-                    .and_then(|item| item.as_bool())
-                    == Some(false)
-            {
-                *attention = true;
-                finding(
-                    "attention",
-                    "codex hook enablement",
-                    "inline hooks or disabled user hooks",
-                    "reconcile Codex config.toml and rerun alter-bridge config codex",
-                );
-            }
+    if let Some(doc) = codex_document {
+        if legacy_plugin {
+            *attention = true;
+            finding(
+                "attention",
+                "codex legacy plugin",
+                "enabled duplicate handler",
+                "disable the legacy alter-bridge plugin in Codex config",
+            );
+        }
+        if setup::has_inline_codex_hooks(&doc) || setup::codex_hooks_disabled(&doc) {
+            *attention = true;
+            finding(
+                "attention",
+                "codex hook enablement",
+                "inline hooks or disabled user hooks",
+                "reconcile Codex config.toml and rerun alter-bridge config codex",
+            );
         }
     }
     finding(
@@ -520,37 +462,25 @@ fn inspect_provider(
     );
 }
 
-/// Prints local findings first, then bounded nonactivating remote observations.
-pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
-    if !args.is_empty() {
-        return Err(Exit::Usage("usage: alter-bridge doctor\nexit: 0 observed checks healthy, 1 attention, 2 invalid invocation\n".into()));
-    }
-    let mut attention = false;
-
-    finding(
-        "unchecked",
-        "server operation versus device connection",
-        "a local server is started through Docker/Compose; device connection targets an existing local, LAN or online server and does not start it",
-        "local server operator: follow deployment Compose instructions; existing-server client: alter-bridge connect device <url> --hexid <code> [--id <device>]; remote clients do not need local Docker",
-    );
-
-    inspect_binary(&mut attention);
+/// Reports the private config file, broker URL, device ID, and credential presence; returns the preferences when readable.
+fn inspect_config(home: &Path, attention: &mut bool) -> Option<config::ConfigFile> {
     let path = config::path(home);
+    let inspect = format!("inspect ~/.config/{} privately", config::CONFIG_NAME);
     let config_exists = match fs::symlink_metadata(&path) {
         Ok(metadata) => {
             if !metadata.is_file() {
-                attention = true;
+                *attention = true;
                 finding(
                     "attention",
                     "config path",
                     "not a regular private file",
-                    "inspect ~/.config/alter-bridge.json privately",
+                    &inspect,
                 );
             }
             true
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            attention = true;
+            *attention = true;
             finding(
                 "attention",
                 "config path",
@@ -560,13 +490,8 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             false
         }
         Err(_) => {
-            attention = true;
-            finding(
-                "unknown",
-                "config path",
-                "cannot inspect",
-                "inspect ~/.config/alter-bridge.json privately",
-            );
+            *attention = true;
+            finding("unknown", "config path", "cannot inspect", &inspect);
             true
         }
     };
@@ -579,45 +504,52 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                 finding(
                     "ok",
                     "config",
-                    &format!("schema 3; private file ~/.config/alter-bridge.json mode {mode:03o}"),
+                    &format!(
+                        "schema {}; private file ~/.config/{} mode {mode:03o}",
+                        config::VERSION,
+                        config::CONFIG_NAME
+                    ),
                     "none",
                 );
             }
             Some(file)
         }
         Err(error) => {
-            attention = true;
+            *attention = true;
             let detail = if error.contains("unsupported version") {
-                "unsupported config schema; version 3 required without automatic migration"
+                format!(
+                    "unsupported config schema; version {} required without automatic migration",
+                    config::VERSION
+                )
             } else if error.contains("private") || error.contains("owned") {
-                "unsafe config permissions or ownership"
+                "unsafe config permissions or ownership".into()
             } else {
-                "malformed or unreadable config"
+                "malformed or unreadable config".into()
             };
             finding(
                 "attention",
                 "config",
-                detail,
-                "inspect ~/.config/alter-bridge.json privately; repair it before reconnecting",
+                &detail,
+                &format!("{inspect}; repair it before reconnecting"),
             );
             None
         }
     };
     let credential_repair = if preferences.is_some() {
-        "alter-bridge connect device <url> --hexid <code> [--id <device>]"
+        "alter-bridge connect device <url> --hexid <code> [--id <device>]".to_owned()
     } else {
-        "inspect ~/.config/alter-bridge.json privately; repair schema and permissions before reconnecting"
+        format!("{inspect}; repair schema and permissions before reconnecting")
     };
     let broker = preferences.as_ref().and_then(|file| file.url.as_deref());
     if let Some(url) = broker {
         finding("ok", "broker URL", url, "none");
     } else {
-        attention = true;
+        *attention = true;
         finding(
             "attention",
             "broker URL",
             "absent or unchecked",
-            credential_repair,
+            &credential_repair,
         );
     }
     let device = preferences
@@ -626,12 +558,12 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
     if let Some(id) = device {
         finding("ok", "device ID", id, "none");
     } else {
-        attention = true;
+        *attention = true;
         finding(
             "attention",
             "device ID",
             "absent or unchecked",
-            credential_repair,
+            &credential_repair,
         );
     }
     let token = preferences.as_ref().and_then(|file| file.token.as_deref());
@@ -646,29 +578,20 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             "none",
         );
     } else {
-        attention = true;
+        *attention = true;
         finding(
             "attention",
             "credentials",
             "token/key absent or unchecked [masked]",
-            credential_repair,
+            &credential_repair,
         );
     }
-    let setup_record = preferences.as_ref().and_then(|file| file.setup.as_ref());
-    inspect_provider(
-        "codex",
-        home,
-        broker,
-        setup_record.and_then(|value| value.get("codex")),
-        &mut attention,
-    );
-    inspect_provider(
-        "claude",
-        home,
-        broker,
-        setup_record.and_then(|value| value.get("claude")),
-        &mut attention,
-    );
+
+    preferences
+}
+
+/// Reports the OpenCode integration and its runtime MCP state, or that it is optional.
+fn inspect_opencode(home: &Path, setup_record: Option<&Value>, attention: &mut bool) {
     if crate::opencode::enabled(home) {
         match crate::opencode::mcp_status(home) {
             Ok(Some(state)) if state == "connected" => finding(
@@ -678,7 +601,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                 "none",
             ),
             Ok(state) => {
-                attention = true;
+                *attention = true;
                 finding(
                     "attention",
                     "opencode runtime MCP",
@@ -690,7 +613,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                 );
             }
             Err(error) => {
-                attention = true;
+                *attention = true;
                 finding(
                     "attention",
                     "opencode service",
@@ -700,7 +623,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             }
         }
     } else if setup_record.is_some_and(|value| value.get("opencode").is_some()) {
-        attention = true;
+        *attention = true;
         finding(
             "attention",
             "opencode setup",
@@ -715,11 +638,15 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             "run alter-bridge config opencode if you use OpenCode",
         );
     }
-    let plist = crate::launchd::plist_path(home);
+}
+
+/// Reports the launchd job file, the daemon lock state, and the delivery log tail.
+fn inspect_local_daemon(home: &Path, attention: &mut bool) {
+    let plist = launchd::plist_path(home);
     match read_file(&plist) {
         Ok(Some(bytes))
             if std::str::from_utf8(&bytes).ok().is_some_and(|text| {
-                text.contains("com.rntgspr.alter-bridge")
+                text.contains(launchd::LABEL)
                     && text.contains("<string>daemon</string><string>run</string>")
             }) =>
         {
@@ -731,7 +658,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             )
         }
         _ => {
-            attention = true;
+            *attention = true;
             finding(
                 "attention",
                 "launchd definition",
@@ -748,7 +675,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             "none",
         ),
         Some("starting" | "disconnected") => {
-            attention = true;
+            *attention = true;
             finding(
                 "attention",
                 "daemon local lock",
@@ -757,7 +684,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             );
         }
         Some(_) => {
-            attention = true;
+            *attention = true;
             finding(
                 "unknown",
                 "daemon local lock",
@@ -766,7 +693,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             );
         }
         None => {
-            attention = true;
+            *attention = true;
             finding(
                 "attention",
                 "daemon local lock",
@@ -791,6 +718,16 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             "inspect ~/Library/Logs/alter-bridge.log privately and test delivery manually",
         ),
     }
+}
+
+/// Probes broker health, device state, and native registration within one shared deadline.
+fn inspect_remote(
+    home: &Path,
+    broker: Option<&str>,
+    device: Option<&str>,
+    token: Option<&str>,
+    attention: &mut bool,
+) {
     if let Some(url) = broker {
         let started = Instant::now();
         for (route, subject, expected) in [
@@ -799,7 +736,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         ] {
             let remaining = PROBE_BUDGET.saturating_sub(started.elapsed());
             if remaining.is_zero() {
-                attention = true;
+                *attention = true;
                 finding(
                     "unknown",
                     subject,
@@ -816,7 +753,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                     "none",
                 ),
                 Ok(false) => {
-                    attention = true;
+                    *attention = true;
                     finding(
                         "attention",
                         subject,
@@ -825,7 +762,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                     );
                 }
                 Err(error) => {
-                    attention = true;
+                    *attention = true;
                     finding(
                         "unknown",
                         subject,
@@ -838,7 +775,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         if let Some(token) = token {
             let remaining = PROBE_BUDGET.saturating_sub(started.elapsed());
             if remaining.is_zero() {
-                attention = true;
+                *attention = true;
                 finding(
                     "unknown",
                     "device state",
@@ -859,7 +796,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                             DeviceState::Revoked => "revoked",
                         };
                         if status.state != DeviceState::Active {
-                            attention = true;
+                            *attention = true;
                         }
                         finding(
                             if status.state == DeviceState::Active {
@@ -882,12 +819,12 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                             "alter-bridge daemon status; inspect daemon log; restart daemon if needed",
                         );
                         if !status.connected {
-                            attention = true;
+                            *attention = true;
                         }
                         if status.state == DeviceState::Active {
                             let remaining = PROBE_BUDGET.saturating_sub(started.elapsed());
                             if remaining.is_zero() {
-                                attention = true;
+                                *attention = true;
                                 finding(
                                     "unknown",
                                     "native registration",
@@ -915,7 +852,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                                         );
                                     }
                                     Err(error) => {
-                                        attention = true;
+                                        *attention = true;
                                         finding(
                                             "unknown",
                                             "native registration",
@@ -935,7 +872,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                         }
                     }
                     Ok(_) => {
-                        attention = true;
+                        *attention = true;
                         finding(
                             "attention",
                             "device state",
@@ -947,7 +884,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                         status: 401,
                         code: Some(alter_bridge_protocol::ErrorCode::DeviceRevoked),
                     }) => {
-                        attention = true;
+                        *attention = true;
                         finding(
                             "attention",
                             "device state",
@@ -959,7 +896,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                         status: 401,
                         code: Some(alter_bridge_protocol::ErrorCode::Unauthenticated),
                     }) => {
-                        attention = true;
+                        *attention = true;
                         finding(
                             "attention",
                             "device state",
@@ -971,7 +908,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                         code: Some(alter_bridge_protocol::ErrorCode::IdentityConflict),
                         ..
                     }) => {
-                        attention = true;
+                        *attention = true;
                         finding(
                             "attention",
                             "device state",
@@ -980,7 +917,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                         );
                     }
                     Err(error) => {
-                        attention = true;
+                        *attention = true;
                         finding(
                             "unknown",
                             "device state",
@@ -1006,6 +943,46 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             "repair private config and rerun alter-bridge doctor",
         );
     }
+}
+
+/// Prints local findings first, then bounded nonactivating remote observations.
+pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
+    if !args.is_empty() {
+        return Err(Exit::Usage("usage: alter-bridge doctor\nexit: 0 observed checks healthy, 1 attention, 2 invalid invocation\n".into()));
+    }
+    let mut attention = false;
+
+    finding(
+        "unchecked",
+        "server operation versus device connection",
+        "a local server is started through Docker/Compose; device connection targets an existing local, LAN or online server and does not start it",
+        "local server operator: follow deployment Compose instructions; existing-server client: alter-bridge connect device <url> --hexid <code> [--id <device>]; remote clients do not need local Docker",
+    );
+
+    inspect_binary(&mut attention);
+    let preferences = inspect_config(home, &mut attention);
+    let broker = preferences.as_ref().and_then(|file| file.url.as_deref());
+    let setup_record = preferences.as_ref().and_then(|file| file.setup.as_ref());
+    for provider in Provider::MANAGED {
+        inspect_provider(
+            provider,
+            home,
+            broker,
+            setup_record.and_then(|value| value.get(provider.as_str())),
+            &mut attention,
+        );
+    }
+    inspect_opencode(home, setup_record, &mut attention);
+    inspect_local_daemon(home, &mut attention);
+    inspect_remote(
+        home,
+        broker,
+        preferences
+            .as_ref()
+            .and_then(|file| file.device_id.as_deref()),
+        preferences.as_ref().and_then(|file| file.token.as_deref()),
+        &mut attention,
+    );
     if attention {
         Err(Exit::Failure("doctor found attention items".into()))
     } else {

@@ -5,10 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,6 +13,7 @@ use sha2::{Digest, Sha256};
 use toml_edit::{value, DocumentMut, Item, Table};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
+use crate::session::{Layout, Provider};
 use crate::{config, Exit};
 
 const OWNER: &str = "rntgspr/alter-bridge-client";
@@ -43,17 +41,40 @@ struct Change {
     next: Vec<u8>,
 }
 
+/// Inputs shared by the confirmed setup steps of one managed provider.
+struct Context {
+    provider: Provider,
+    layout: Layout,
+    preferences: config::ConfigFile,
+    broker: String,
+    bin: String,
+    tag: String,
+    offline_root: Option<PathBuf>,
+}
+
+/// Provider file changes and owned obsolete files computed before any write.
+struct Plan {
+    changes: Vec<Change>,
+    obsolete: Vec<(PathBuf, Vec<u8>)>,
+    kept_modified: Vec<PathBuf>,
+    helper: String,
+}
+
+/// Returns `<prefix>` when `running` is `<prefix>/Cellar/alter-bridge/<version>/bin/alter-bridge`.
+fn cellar_prefix(running: &Path) -> Option<&Path> {
+    if running.ancestors().nth(4).and_then(Path::file_name) != Some("Cellar".as_ref()) {
+        return None;
+    }
+    running.ancestors().nth(5)
+}
+
 /// Returns the stable `alter-bridge` path that resolves to the running CLI: the Homebrew
 /// `<prefix>/bin/alter-bridge` above a Cellar keg, otherwise the first `PATH` entry linked to it
 /// (a development symlink to a build output survives rebuilds).
 pub(crate) fn stable_bin() -> Option<PathBuf> {
     let running = std::env::current_exe().and_then(fs::canonicalize).ok()?;
 
-    // Cellar layout: <prefix>/Cellar/alter-bridge/<version>/bin/alter-bridge
-    let cellar = running
-        .ancestors()
-        .nth(5)
-        .filter(|_| running.ancestors().nth(4).and_then(Path::file_name) == Some("Cellar".as_ref()))
+    let cellar = cellar_prefix(&running)
         .map(|prefix| prefix.join("bin/alter-bridge"))
         .filter(|path| fs::canonicalize(path).ok().as_ref() == Some(&running));
     if cellar.is_some() {
@@ -126,28 +147,45 @@ fn valid_manifest(manifest: &Manifest) -> bool {
 
 /// Previews one provider installation and performs no download or mutation until confirmed.
 pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
+    let usage = || {
+        Exit::Usage(
+            "usage: alter-bridge config codex|claude|opencode [--assets /absolute/package-root]\n"
+                .into(),
+        )
+    };
     let (provider, offline_root) = match args {
         [provider] => (provider, None),
         [provider, flag, root] if flag == "--assets" => (provider, Some(PathBuf::from(root))),
-        _ => {
-            return Err(Exit::Usage(
-                "usage: alter-bridge config codex|claude|opencode [--assets /absolute/package-root]\n"
-                    .into(),
-            ));
-        }
+        _ => return Err(usage()),
     };
-    if provider == "opencode" && offline_root.is_none() {
+    let provider = provider.parse::<Provider>().ok();
+    if provider == Some(Provider::OpenCode) && offline_root.is_none() {
         return crate::opencode::configure(home);
     }
-    if provider != "codex" && provider != "claude" {
-        return Err(Exit::Usage(
-            "usage: alter-bridge config codex|claude|opencode [--assets /absolute/package-root]\n"
-                .into(),
-        ));
-    }
+    let Some((provider, layout)) =
+        provider.and_then(|provider| Some((provider, provider.layout(home)?)))
+    else {
+        return Err(usage());
+    };
 
+    let Some(context) = preflight(provider, layout, offline_root, home)? else {
+        return Ok(());
+    };
+    let assets = load_assets(&context)?;
+    let plan = plan(&context, assets)?;
+    apply(&context, plan, home)
+}
+
+/// Checks broker, policy, binary, and legacy plugin state, previews the changes, and asks for
+/// confirmation; returns `None` when the user declines.
+fn preflight(
+    provider: Provider,
+    layout: Layout,
+    offline_root: Option<PathBuf>,
+    home: &Path,
+) -> Result<Option<Context>, Exit> {
     let preferences = config::preferences(home).map_err(Exit::Failure)?;
-    let broker = preferences.url.as_deref().ok_or_else(|| {
+    let broker = preferences.url.clone().ok_or_else(|| {
         Exit::Failure("save a broker URL with connect before configuring a provider".into())
     })?;
     if broker.contains(['\n', '\r']) {
@@ -155,35 +193,9 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             "broker URL cannot be quoted safely in provider commands".into(),
         ));
     }
-    let codex_root = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"));
-    let claude_root = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".claude"));
-    let skill_root = if provider == "codex" {
-        home.join(".agents")
-    } else {
-        claude_root.clone()
-    };
-    let (hooks, mcp) = if provider == "codex" {
-        (
-            codex_root.join("hooks.json"),
-            codex_root.join("config.toml"),
-        )
-    } else {
-        (
-            claude_root.join("settings.json"),
-            if std::env::var_os("CLAUDE_CONFIG_DIR").is_some() {
-                claude_root.join(".claude.json")
-            } else {
-                home.join(".claude.json")
-            },
-        )
-    };
-    if provider == "codex" {
+    if provider == Provider::Codex {
         for requirements in [
-            codex_root.join("requirements.toml"),
+            layout.root.join("requirements.toml"),
             PathBuf::from("/etc/codex/requirements.toml"),
         ] {
             let bytes = if requirements.starts_with("/etc/codex") {
@@ -202,49 +214,33 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                     .and_then(Item::as_value)
                     .and_then(|value| value.as_bool())
                     == Some(true)
-                    || document
-                        .get("features")
-                        .and_then(|features| features.get("hooks"))
-                        .and_then(Item::as_value)
-                        .and_then(|value| value.as_bool())
-                        == Some(false)
+                    || codex_hooks_disabled(&document)
                 {
                     return Err(Exit::Failure("Codex managed policy blocks user hooks; request a managed installation instead".into()));
                 }
             }
         }
-        if let Some(bytes) = read_existing(&mcp).map_err(Exit::Failure)? {
+        if let Some(bytes) = read_existing(&layout.mcp).map_err(Exit::Failure)? {
             let document: DocumentMut = std::str::from_utf8(&bytes)
                 .map_err(|_| Exit::Failure("invalid Codex config UTF-8".into()))?
                 .parse()
                 .map_err(|_| Exit::Failure("invalid Codex config TOML".into()))?;
-            if document
-                .get("features")
-                .and_then(|features| features.get("hooks"))
-                .and_then(Item::as_value)
-                .and_then(|value| value.as_bool())
-                == Some(false)
-            {
+            if codex_hooks_disabled(&document) {
                 return Err(Exit::Failure(
                     "Codex user config disables hooks; enable them before native setup".into(),
                 ));
             }
         }
-    } else if let Some(bytes) = read_existing(&hooks).map_err(Exit::Failure)? {
+    } else if let Some(bytes) = read_existing(&layout.hooks).map_err(Exit::Failure)? {
         let settings: Value = serde_json::from_slice(&bytes)
             .map_err(|_| Exit::Failure("invalid Claude settings JSON".into()))?;
-        if settings.get("disableAllHooks").and_then(Value::as_bool) == Some(true)
-            || settings
-                .get("allowManagedHooksOnly")
-                .and_then(Value::as_bool)
-                == Some(true)
-        {
+        if claude_hooks_blocked(&settings) {
             return Err(Exit::Failure(
                 "Claude settings block user hooks; update policy before native setup".into(),
             ));
         }
     }
-    if provider == "claude" {
+    if provider == Provider::Claude {
         for path in [
             PathBuf::from("/Library/Application Support/ClaudeCode/managed-settings.json"),
             PathBuf::from("/etc/claude-code/managed-settings.json"),
@@ -252,12 +248,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             if let Some(bytes) = read_system_policy(&path).map_err(Exit::Failure)? {
                 let settings: Value = serde_json::from_slice(&bytes)
                     .map_err(|_| Exit::Failure("invalid Claude managed settings JSON".into()))?;
-                if settings.get("disableAllHooks").and_then(Value::as_bool) == Some(true)
-                    || settings
-                        .get("allowManagedHooksOnly")
-                        .and_then(Value::as_bool)
-                        == Some(true)
-                {
+                if claude_hooks_blocked(&settings) {
                     return Err(Exit::Failure(
                         "Claude managed settings block user hooks; request a managed installation"
                             .into(),
@@ -272,17 +263,18 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             "native setup requires the running CLI at the Homebrew <prefix>/bin/alter-bridge; run `brew install rntgspr/tap/alter-bridge` and run config through that path before configuring hooks".into(),
         )
     })?;
-    let bin_text = bin
-        .to_str()
-        .ok_or_else(|| Exit::Failure("binary path is not UTF-8".into()))?;
-    if bin_text.contains(['\n', '\r']) {
+    let offline_root = offline_root.or_else(|| bundled_root(&bin));
+    let bin = bin
+        .into_os_string()
+        .into_string()
+        .map_err(|_| Exit::Failure("binary path is not UTF-8".into()))?;
+    if bin.contains(['\n', '\r']) {
         return Err(Exit::Failure(
             "binary path cannot be quoted safely in provider commands".into(),
         ));
     }
-    let offline_root = offline_root.or_else(|| bundled_root(&bin));
 
-    let plugin = old_plugin(provider, &mcp, &hooks).map_err(Exit::Failure)?;
+    let plugin = old_plugin(provider, &layout).map_err(Exit::Failure)?;
     if let Some(root) = &offline_root {
         if !root.is_absolute() {
             return Err(Exit::Usage(
@@ -296,12 +288,12 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
     } else {
         println!("Source: https://github.com/{OWNER}/tree/{tag} (exact release tag)");
     }
-    println!("Provider: {provider}; broker: {broker}/mcp");
+    println!("Provider: {}; broker: {broker}/mcp", provider.as_str());
     println!(
         "Skills: {}\nHooks: {}\nMCP: {}",
-        skill_root.join("skills").display(),
-        hooks.display(),
-        mcp.display()
+        layout.skill_root.join("skills").display(),
+        layout.hooks.display(),
+        layout.mcp.display()
     );
     println!(
         "Managed changes: version-matched skills, SessionStart/UserPromptSubmit hooks, alter-bridge HTTP MCP entry and private setup record"
@@ -309,7 +301,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
     if plugin {
         return Err(Exit::Failure(format!(
             "enabled old alter-bridge plugin detected; disable its entry in {} before native setup, then run this command again",
-            if provider == "claude" {
+            if provider == Provider::Claude {
                 "Claude enabledPlugins"
             } else {
                 "Codex plugin config"
@@ -326,17 +318,26 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         .map_err(|_| Exit::Failure("cannot read confirmation".into()))?;
     if !answer.trim().eq_ignore_ascii_case("y") {
         println!("declined; no assets downloaded or changed");
-        return Ok(());
+        return Ok(None);
     }
 
-    let prior_setup = preferences
-        .setup
-        .as_ref()
-        .and_then(|setup| setup.get(provider));
+    Ok(Some(Context {
+        provider,
+        layout,
+        preferences,
+        broker,
+        bin,
+        tag,
+        offline_root,
+    }))
+}
+
+/// Reads the release manifest and every listed asset, verifying version, file set, and digests.
+fn load_assets(context: &Context) -> Result<BTreeMap<String, Vec<u8>>, Exit> {
     let asset = |path: &str| -> Result<Vec<u8>, String> {
-        match &offline_root {
+        match &context.offline_root {
             Some(root) => read_bundled(root, path),
-            None => fetch(&tag, path),
+            None => fetch(&context.tag, path),
         }
     };
     let manifest_bytes = asset("native-assets/manifest.json").map_err(Exit::Failure)?;
@@ -363,10 +364,24 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         assets.insert(name.clone(), bytes);
     }
 
-    let previous_record = preferences
+    Ok(assets)
+}
+
+/// Computes merged hooks, MCP entry, skill files, and owned obsolete files without writing.
+fn plan(context: &Context, assets: BTreeMap<String, Vec<u8>>) -> Result<Plan, Exit> {
+    let Context {
+        provider,
+        layout,
+        broker,
+        bin,
+        ..
+    } = context;
+    let provider = *provider;
+    let previous_record = context
+        .preferences
         .setup
         .as_ref()
-        .and_then(|setup| setup.get(provider));
+        .and_then(|setup| setup.get(provider.as_str()));
     let recorded = previous_record
         .and_then(|record| record.get("files"))
         .and_then(Value::as_object);
@@ -374,12 +389,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         .and_then(|record| record.get("broker"))
         .and_then(Value::as_str);
     if let Some(old) = previous_broker {
-        let expected = format!(
-            "{} mcp headers --url {}",
-            shell_quote(bin_text),
-            shell_quote(old)
-        );
-        let hash = entry_digest(provider, old, &expected);
+        let hash = entry_digest(provider, old, &helper_command(bin, old));
         if previous_record
             .and_then(|record| record.get("mcp_entry_sha256"))
             .and_then(Value::as_str)
@@ -393,76 +403,42 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
     let command = |register: bool| {
         format!(
             "{} hook {}{}",
-            shell_quote(bin_text),
-            provider,
+            shell_quote(bin),
+            provider.as_str(),
             if register { " --register-only" } else { "" }
         )
     };
-    let hook_asset = if provider == "codex" {
-        "native-assets/codex-hooks.json"
-    } else {
-        "native-assets/claude-hooks.json"
-    };
-    let template: Value = serde_json::from_slice(&assets[hook_asset])
+    let hook_asset = format!("native-assets/{}-hooks.json", provider.as_str());
+    let template: Value = serde_json::from_slice(&assets[&hook_asset])
         .map_err(|_| Exit::Failure("release hook template is invalid".into()))?;
-    let old_hooks = read_existing(&hooks).map_err(Exit::Failure)?;
+    let old_hooks = read_existing(&layout.hooks).map_err(Exit::Failure)?;
     let hooks_next =
         merge_hooks(old_hooks.as_deref(), &template, &command).map_err(Exit::Failure)?;
-    let helper = format!(
-        "{} mcp headers --url {}",
-        shell_quote(bin_text),
-        shell_quote(broker)
-    );
-    let old_mcp = read_existing(&mcp).map_err(Exit::Failure)?;
-    let unowned_entry = old_mcp.as_deref().is_some_and(|bytes| {
-        if provider == "claude" {
-            serde_json::from_slice::<Value>(bytes)
-                .ok()
-                .and_then(|root| {
-                    root.get("mcpServers")
-                        .and_then(|servers| servers.get("alter-bridge"))
-                        .cloned()
-                })
-                .is_some()
-        } else {
-            std::str::from_utf8(bytes)
-                .ok()
-                .and_then(|text| text.parse::<DocumentMut>().ok())
-                .is_some_and(|doc| {
-                    doc.get("mcp_servers")
-                        .and_then(|servers| servers.get("alter-bridge"))
-                        .is_some()
-                })
-        }
-    });
+    let helper = helper_command(bin, broker);
+    let old_mcp = read_existing(&layout.mcp).map_err(Exit::Failure)?;
+    let unowned_entry = old_mcp
+        .as_deref()
+        .is_some_and(|bytes| has_mcp_entry(provider, bytes));
     let previous_entry = previous_broker
-        .or_else(|| (offline_root.is_some() && unowned_entry).then_some(broker))
-        .map(|old| {
-            (
-                format!("{old}/mcp"),
-                format!(
-                    "{} mcp headers --url {}",
-                    shell_quote(bin_text),
-                    shell_quote(old)
-                ),
-            )
-        });
-    let mcp_next = if provider == "claude" {
-        merge_claude_mcp(old_mcp.as_deref(), broker, &helper, previous_entry.as_ref())
-            .map_err(Exit::Failure)?
-    } else {
-        merge_codex_mcp(old_mcp.as_deref(), broker, &helper, previous_entry.as_ref())
-            .map_err(Exit::Failure)?
-    };
+        .or_else(|| (context.offline_root.is_some() && unowned_entry).then_some(broker.as_str()))
+        .map(|old| (format!("{old}/mcp"), helper_command(bin, old)));
+    let mcp_next = merge_mcp(
+        provider,
+        old_mcp.as_deref(),
+        broker,
+        &helper,
+        previous_entry.as_ref(),
+    )
+    .map_err(Exit::Failure)?;
 
     let mut changes = vec![
         Change {
-            path: hooks.clone(),
+            path: layout.hooks.clone(),
             previous: old_hooks,
             next: hooks_next,
         },
         Change {
-            path: mcp.clone(),
+            path: layout.mcp.clone(),
             previous: old_mcp,
             next: mcp_next,
         },
@@ -471,7 +447,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         if !source.starts_with("skills/") {
             continue;
         }
-        let path = skill_root.join(&source);
+        let path = layout.skill_root.join(&source);
         let previous = read_existing(&path).map_err(Exit::Failure)?;
         if let Some(old) = &previous {
             if old != &next
@@ -485,7 +461,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                     path.display()
                 )));
             }
-            if prior_setup.is_none() && (offline_root.is_none() || old != &next) {
+            if previous_record.is_none() && (context.offline_root.is_none() || old != &next) {
                 return Err(Exit::Failure(format!(
                     "{} exists without setup ownership; use matching offline assets for previewed reconciliation",
                     path.display()
@@ -498,17 +474,17 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             next,
         });
     }
-    let mut obsolete_commands = Vec::new();
+    let mut obsolete = Vec::new();
     let mut kept_modified = Vec::new();
-    let skills_dir = skill_root.join("skills");
+    let skills_dir = layout.skill_root.join("skills");
     if let Some(files) = recorded {
         for (path, expected) in files {
             let path = PathBuf::from(path);
             if changes.iter().any(|change| change.path == path) {
                 continue;
             }
-            let command = provider == "claude"
-                && path.parent() == Some(claude_root.join("commands").as_path())
+            let command = provider == Provider::Claude
+                && path.parent() == Some(layout.root.join("commands").as_path())
                 && path.extension().is_some_and(|extension| extension == "md");
             if !command && !path.starts_with(&skills_dir) {
                 continue;
@@ -520,12 +496,33 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
                 kept_modified.push(path);
                 continue;
             }
-            obsolete_commands.push((path, bytes));
+            obsolete.push((path, bytes));
         }
     }
+
+    Ok(Plan {
+        changes,
+        obsolete,
+        kept_modified,
+        helper,
+    })
+}
+
+/// Rechecks every planned file under the config lock, writes the changes, removes owned obsolete
+/// files, and saves the private setup record.
+fn apply(context: &Context, plan: Plan, home: &Path) -> Result<(), Exit> {
+    let Plan {
+        changes,
+        obsolete,
+        kept_modified,
+        helper,
+    } = plan;
+    let provider = context.provider.as_str();
+    let broker = context.broker.as_str();
+    let skills_dir = context.layout.skill_root.join("skills");
     let mut transaction = config::Transaction::open(home).map_err(Exit::Failure)?;
     if transaction.file.url.as_deref() != Some(broker)
-        || transaction.file.setup != preferences.setup
+        || transaction.file.setup != context.preferences.setup
     {
         return Err(Exit::Failure(
             "private config changed during setup; retry".into(),
@@ -539,7 +536,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             )));
         }
     }
-    for (path, bytes) in &obsolete_commands {
+    for (path, bytes) in &obsolete {
         if read_existing(path).map_err(Exit::Failure)?.as_deref() != Some(bytes.as_slice()) {
             return Err(Exit::Failure(format!(
                 "{} changed during setup; retry",
@@ -559,12 +556,12 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         .as_object_mut()
         .ok_or_else(|| Exit::Failure("private setup metadata is invalid".into()))?;
     map.insert(
-        provider.clone(),
+        provider.to_owned(),
         serde_json::to_value(Record {
             version: VERSION.into(),
-            tag,
+            tag: context.tag.clone(),
             broker: broker.into(),
-            mcp_entry_sha256: entry_digest(provider, broker, &helper),
+            mcp_entry_sha256: entry_digest(context.provider, broker, &helper),
             files,
         })
         .unwrap(),
@@ -585,7 +582,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             changed.push(change.path.display().to_string());
         }
     }
-    for (path, _) in &obsolete_commands {
+    for (path, _) in &obsolete {
         fs::remove_file(path).map_err(|_| {
             Exit::Failure(format!(
                 "partial setup; cannot remove owned obsolete file {}",
@@ -628,9 +625,18 @@ pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
+/// Returns the MCP headers-helper command for one broker; its exact text feeds the ownership digest.
+fn helper_command(bin: &str, broker: &str) -> String {
+    format!(
+        "{} mcp headers --url {}",
+        shell_quote(bin),
+        shell_quote(broker)
+    )
+}
+
 /// Hashes only the bridge-owned MCP fields, independent of unrelated provider settings.
-fn entry_digest(provider: &str, broker: &str, helper: &str) -> String {
-    let entry = if provider == "claude" {
+fn entry_digest(provider: Provider, broker: &str, helper: &str) -> String {
+    let entry = if provider == Provider::Claude {
         json!({"type":"http","url":format!("{broker}/mcp"),"headersHelper":helper})
     } else {
         json!({"url":format!("{broker}/mcp"),"http_headers_helper":helper})
@@ -638,21 +644,106 @@ fn entry_digest(provider: &str, broker: &str, helper: &str) -> String {
     digest(&serde_json::to_vec(&entry).expect("fixed MCP entry serializes"))
 }
 
+/// Merges the provider's named MCP entry, keeping unrelated configuration.
+fn merge_mcp(
+    provider: Provider,
+    existing: Option<&[u8]>,
+    broker: &str,
+    helper: &str,
+    previous: Option<&(String, String)>,
+) -> Result<Vec<u8>, String> {
+    if provider == Provider::Codex {
+        merge_codex_mcp(existing, broker, helper, previous)
+    } else {
+        merge_claude_mcp(existing, broker, helper, previous)
+    }
+}
+
+/// Reports whether a Claude settings value enables a legacy alter-bridge plugin.
+pub(crate) fn claude_plugin_enabled(settings: &Value) -> bool {
+    settings
+        .get("enabledPlugins")
+        .and_then(Value::as_object)
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|(name, enabled)| name.contains("alter-bridge") && enabled == true)
+        })
+}
+
+/// Reports whether a Codex config enables a legacy alter-bridge plugin; a missing flag means enabled.
+pub(crate) fn codex_plugin_enabled(document: &DocumentMut) -> bool {
+    document
+        .get("plugins")
+        .and_then(Item::as_table_like)
+        .is_some_and(|entries| {
+            entries.iter().any(|(name, item)| {
+                name.contains("alter-bridge")
+                    && item
+                        .get("enabled")
+                        .and_then(Item::as_value)
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(true)
+            })
+        })
+}
+
+/// Reports whether Claude settings disable all hooks or allow only managed hooks.
+pub(crate) fn claude_hooks_blocked(settings: &Value) -> bool {
+    settings.get("disableAllHooks").and_then(Value::as_bool) == Some(true)
+        || settings
+            .get("allowManagedHooksOnly")
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+/// Reports whether a Codex TOML document sets `features.hooks = false`.
+pub(crate) fn codex_hooks_disabled(document: &DocumentMut) -> bool {
+    document
+        .get("features")
+        .and_then(|features| features.get("hooks"))
+        .and_then(Item::as_value)
+        .and_then(|value| value.as_bool())
+        == Some(false)
+}
+
+/// Reports whether provider MCP config bytes declare an `alter-bridge` server entry.
+pub(crate) fn has_mcp_entry(provider: Provider, bytes: &[u8]) -> bool {
+    if provider == Provider::Codex {
+        std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| text.parse::<DocumentMut>().ok())
+            .is_some_and(|doc| {
+                doc.get("mcp_servers")
+                    .and_then(|servers| servers.get("alter-bridge"))
+                    .is_some()
+            })
+    } else {
+        serde_json::from_slice::<Value>(bytes)
+            .ok()
+            .is_some_and(|root| {
+                root.get("mcpServers")
+                    .and_then(|servers| servers.get("alter-bridge"))
+                    .is_some()
+            })
+    }
+}
+
 /// Confirms the installed provider entry still belongs to the saved broker before launching it.
-pub(crate) fn verify_managed_entry(provider: &str, home: &Path) -> Result<(), String> {
-    if provider == "opencode" {
+pub(crate) fn verify_managed_entry(provider: Provider, home: &Path) -> Result<(), String> {
+    let Some(layout) = provider.layout(home) else {
         return if crate::opencode::enabled(home) {
             Ok(())
         } else {
             Err("OpenCode integration is not recorded for the saved broker; run alter-bridge config opencode".into())
         };
-    }
+    };
     let preferences = config::preferences(home)?;
     let broker = preferences.url.ok_or("no saved broker URL")?;
     let record = preferences
         .setup
         .as_ref()
-        .and_then(|setup| setup.get(provider))
+        .and_then(|setup| setup.get(provider.as_str()))
         .ok_or("provider native setup is not installed; run alter-bridge config first")?;
     if record.get("broker").and_then(Value::as_str) != Some(&broker) {
         return Err(
@@ -662,86 +753,31 @@ pub(crate) fn verify_managed_entry(provider: &str, home: &Path) -> Result<(), St
     }
     let bin = stable_bin().ok_or("stable alter-bridge binary path not found")?;
     let bin = bin.to_str().ok_or("binary path is not UTF-8")?;
-    let helper = format!(
-        "{} mcp headers --url {}",
-        shell_quote(bin),
-        shell_quote(&broker)
-    );
+    let helper = helper_command(bin, &broker);
     if record.get("mcp_entry_sha256").and_then(Value::as_str)
         != Some(entry_digest(provider, &broker, &helper).as_str())
     {
         return Err("provider MCP ownership record differs".into());
     }
-    let path = if provider == "codex" {
-        std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".codex"))
-            .join("config.toml")
-    } else {
-        std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .map(|root| root.join(".claude.json"))
-            .unwrap_or_else(|| home.join(".claude.json"))
-    };
-    let original = read_existing(&path)?.ok_or("provider MCP config is missing")?;
-    let has_entry = if provider == "codex" {
-        std::str::from_utf8(&original)
-            .ok()
-            .and_then(|text| text.parse::<DocumentMut>().ok())
-            .is_some_and(|doc| {
-                doc.get("mcp_servers")
-                    .and_then(|servers| servers.get("alter-bridge"))
-                    .is_some()
-            })
-    } else {
-        serde_json::from_slice::<Value>(&original)
-            .ok()
-            .is_some_and(|root| {
-                root.get("mcpServers")
-                    .and_then(|servers| servers.get("alter-bridge"))
-                    .is_some()
-            })
-    };
-    if !has_entry {
+    let original = read_existing(&layout.mcp)?.ok_or("provider MCP config is missing")?;
+    if !has_mcp_entry(provider, &original) {
         return Err("owned alter-bridge MCP entry is missing; run config for previewed repair and reopen the provider".into());
     }
     let previous = (format!("{broker}/mcp"), helper.clone());
-    if provider == "codex" {
-        merge_codex_mcp(Some(&original), &broker, &helper, Some(&previous))?;
-    } else {
-        merge_claude_mcp(Some(&original), &broker, &helper, Some(&previous))?;
-    }
+    merge_mcp(provider, Some(&original), &broker, &helper, Some(&previous))?;
     Ok(())
 }
 
 /// Refreshes one previously owned MCP URL after a broker change, without taking the config lock.
 pub(crate) fn refresh_managed_url(
-    provider: &str,
+    provider: Provider,
     home: &Path,
     setup: &mut Value,
     broker: &str,
 ) -> Result<bool, String> {
-    if provider != "codex" && provider != "claude" {
-        return Err("unknown provider".into());
-    }
-    let root = if provider == "codex" {
-        std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".codex"))
-    } else {
-        std::env::var_os("CLAUDE_CONFIG_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".claude"))
-    };
-    let path = if provider == "codex" {
-        root.join("config.toml")
-    } else if std::env::var_os("CLAUDE_CONFIG_DIR").is_some() {
-        root.join(".claude.json")
-    } else {
-        home.join(".claude.json")
-    };
+    let path = provider.layout(home).ok_or("unknown provider")?.mcp;
     let record = setup
-        .get_mut(provider)
+        .get_mut(provider.as_str())
         .and_then(Value::as_object_mut)
         .ok_or("provider setup record is absent")?;
     if !record
@@ -758,31 +794,25 @@ pub(crate) fn refresh_managed_url(
         .to_owned();
     let bin = stable_bin().ok_or("stable alter-bridge binary path not found")?;
     let bin = bin.to_str().ok_or("binary path is not UTF-8")?;
-    let old_helper = format!(
-        "{} mcp headers --url {}",
-        shell_quote(bin),
-        shell_quote(&previous)
-    );
+    let old_helper = helper_command(bin, &previous);
     if record.get("mcp_entry_sha256").and_then(Value::as_str)
         != Some(entry_digest(provider, &previous, &old_helper).as_str())
     {
         return Err("provider MCP ownership record differs".into());
     }
-    let helper = format!(
-        "{} mcp headers --url {}",
-        shell_quote(bin),
-        shell_quote(broker)
-    );
+    let helper = helper_command(bin, broker);
     let old_entry = (format!("{previous}/mcp"), old_helper);
     let original = read_existing(&path)?;
     if original.is_none() {
         return Err("managed provider MCP file is missing; rerun config".into());
     }
-    let next = if provider == "codex" {
-        merge_codex_mcp(original.as_deref(), broker, &helper, Some(&old_entry))?
-    } else {
-        merge_claude_mcp(original.as_deref(), broker, &helper, Some(&old_entry))?
-    };
+    let next = merge_mcp(
+        provider,
+        original.as_deref(),
+        broker,
+        &helper,
+        Some(&old_entry),
+    )?;
     if original.as_deref() != Some(&next) {
         write_guarded(&Change {
             path: path.clone(),
@@ -844,9 +874,6 @@ fn fetch(tag: &str, path: &str) -> Result<Vec<u8>, String> {
     };
     let mut response = match request.call() {
         Ok(response) => response,
-        Err(_) if token.is_none() => {
-            return gh_fetch(tag, path);
-        }
         Err(_) => {
             return Err(format!(
                 "cannot fetch {path} from {OWNER} tag {tag}; check tag and GitHub authentication"
@@ -854,9 +881,6 @@ fn fetch(tag: &str, path: &str) -> Result<Vec<u8>, String> {
         }
     };
     if response.status() != 200 {
-        if token.is_none() {
-            return gh_fetch(tag, path);
-        }
         return Err(format!(
             "GitHub refused {path} at exact tag {tag} (HTTP {}); no fallback was used",
             response.status()
@@ -959,65 +983,6 @@ fn valid_manifest_path(path: &str) -> bool {
         })
 }
 
-/// Uses the existing authenticated gh session without exposing a token in arguments or diagnostics.
-fn gh_fetch(tag: &str, path: &str) -> Result<Vec<u8>, String> {
-    let endpoint = format!("repos/{OWNER}/contents/{path}?ref={tag}");
-    let mut child = Command::new("gh")
-        .args(["api", &endpoint, "--hostname", "github.com", "-H", "Accept: application/vnd.github.raw+json"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| format!("cannot fetch {path} at exact tag {tag}; authenticate with GH_TOKEN, GITHUB_TOKEN, or gh auth login"))?;
-    let stdout = child.stdout.take().ok_or("gh stdout unavailable")?;
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stdout
-            .take((LIMIT + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes);
-        sender.send(result).ok();
-    });
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let bytes = match receiver.recv_timeout(Duration::from_secs(15)) {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            child.kill().ok();
-            child.wait().ok();
-            return Err(format!(
-                "gh timed out or failed while fetching {path} at exact tag {tag}"
-            ));
-        }
-    };
-    if bytes.len() > LIMIT {
-        child.kill().ok();
-        child.wait().ok();
-        return Err("release asset exceeds 1 MiB".into());
-    }
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|_| "cannot inspect gh exit status")?
-        {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            child.kill().ok();
-            child.wait().ok();
-            return Err(format!(
-                "gh timed out while fetching {path} at exact tag {tag}"
-            ));
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    if !status.success() {
-        return Err(format!(
-            "gh could not fetch {path} at exact tag {tag}; check repository access and release tag"
-        ));
-    }
-    Ok(bytes)
-}
-
 /// Reads an existing regular file without following symlinks or accepting oversized data.
 fn read_existing(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let mut file = match OpenOptions::new()
@@ -1032,8 +997,7 @@ fn read_existing(path: &Path) -> Result<Option<Vec<u8>>, String> {
     let metadata = file
         .metadata()
         .map_err(|_| format!("cannot inspect {}", path.display()))?;
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
+    let uid = crate::config::uid();
     if !metadata.is_file()
         || metadata.len() > LIMIT as u64
         || metadata.uid() != uid
@@ -1116,25 +1080,18 @@ pub(crate) fn has_inline_codex_hooks(document: &DocumentMut) -> bool {
 }
 
 /// Finds enabled legacy plugin declarations without changing provider policy.
-fn old_plugin(provider: &str, mcp: &Path, hooks: &Path) -> Result<bool, String> {
-    let bytes = read_existing(hooks)?;
-    if provider == "claude" {
+fn old_plugin(provider: Provider, layout: &Layout) -> Result<bool, String> {
+    let bytes = read_existing(&layout.hooks)?;
+    if provider == Provider::Claude {
         let settings: Value = bytes
             .as_deref()
             .map(serde_json::from_slice)
             .transpose()
             .map_err(|_| "invalid Claude settings JSON".to_string())?
             .unwrap_or_else(|| json!({}));
-        Ok(settings
-            .get("enabledPlugins")
-            .and_then(Value::as_object)
-            .is_some_and(|entries| {
-                entries
-                    .iter()
-                    .any(|(name, enabled)| name.contains("alter-bridge") && enabled == true)
-            }))
+        Ok(claude_plugin_enabled(&settings))
     } else {
-        let bytes = read_existing(mcp)?;
+        let bytes = read_existing(&layout.mcp)?;
         let doc: DocumentMut = bytes
             .as_deref()
             .map(|value| {
@@ -1148,19 +1105,7 @@ fn old_plugin(provider: &str, mcp: &Path, hooks: &Path) -> Result<bool, String> 
         if has_inline_codex_hooks(&doc) {
             return Err("Codex config.toml already declares inline hooks; move them to hooks.json before native setup to keep one representation per user layer".into());
         }
-        Ok(doc
-            .get("plugins")
-            .and_then(Item::as_table_like)
-            .is_some_and(|entries| {
-                entries.iter().any(|(name, item)| {
-                    name.contains("alter-bridge")
-                        && item
-                            .get("enabled")
-                            .and_then(Item::as_value)
-                            .and_then(|value| value.as_bool())
-                            .unwrap_or(true)
-                })
-            }))
+        Ok(codex_plugin_enabled(&doc))
     }
 }
 
@@ -1237,8 +1182,8 @@ fn merge_hooks(
 }
 
 /// Checks the installed owned hook groups against the bundled release template without writes.
-pub(crate) fn verify_hooks(provider: &str, existing: &[u8]) -> bool {
-    let template = if provider == "codex" {
+pub(crate) fn verify_hooks(provider: Provider, existing: &[u8]) -> bool {
+    let template = if provider == Provider::Codex {
         include_bytes!("../../../native-assets/codex-hooks.json").as_slice()
     } else {
         include_bytes!("../../../native-assets/claude-hooks.json").as_slice()
@@ -1255,7 +1200,8 @@ pub(crate) fn verify_hooks(provider: &str, existing: &[u8]) -> bool {
     };
     let command = |register: bool| {
         format!(
-            "{bin} hook {provider}{}",
+            "{bin} hook {}{}",
+            provider.as_str(),
             if register { " --register-only" } else { "" }
         )
     };

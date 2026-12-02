@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use alter_bridge_protocol::limits;
 use serde::{Deserialize, Serialize};
 
-const VERSION: u64 = 3;
+pub(crate) const VERSION: u64 = 3;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-const CONFIG_NAME: &str = "alter-bridge.json";
+pub(crate) const CONFIG_NAME: &str = "alter-bridge.json";
 
 /// Validated connected configuration, without native-session aliases.
 pub struct Config {
@@ -101,7 +101,10 @@ impl ConfigFile {
             .as_deref()
             .is_some_and(|id| !limits::is_device_id(id))
         {
-            return Err("config: device_id must be a lowercase slug of 1 to 128 bytes".into());
+            return Err(format!(
+                "config: device_id must be lowercase alphanumeric segments separated by single hyphens, at most {} bytes",
+                limits::DEVICE_ID_BYTES
+            ));
         }
 
         match (&self.token, &self.disconnect_key) {
@@ -149,6 +152,12 @@ pub fn path(home: &Path) -> PathBuf {
     home.join(".config").join(CONFIG_NAME)
 }
 
+/// Returns the real user ID that owns private files.
+pub(crate) fn uid() -> u32 {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    unsafe { libc::getuid() }
+}
+
 /// Reports whether a host is loopback, the only allowed unencrypted destination.
 fn is_loopback(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
@@ -187,8 +196,7 @@ pub(crate) fn check_url(url: &str) -> Result<String, String> {
 
 /// Refuses special, shared, foreign-owned, or multiply linked credential and lock files.
 fn private_file(metadata: &Metadata) -> Result<(), String> {
-    // SAFETY: getuid has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
+    let uid = uid();
     if !metadata.is_file()
         || metadata.uid() != uid
         || metadata.nlink() != 1
@@ -225,8 +233,7 @@ impl Directory {
         let metadata = file
             .metadata()
             .map_err(|_| "config: cannot inspect configuration parent".to_string())?;
-        // SAFETY: getuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::getuid() };
+        let uid = uid();
         if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
             return Err(
                 "config: configuration parent must be owned and not writable by other users".into(),
