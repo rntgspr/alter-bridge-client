@@ -1292,7 +1292,14 @@ fn merge_codex_mcp(
         let matches_next = current_url == Some(next_url.as_str()) && current_helper == Some(helper);
 
         if (!matches_previous && !matches_next)
-            || current.as_table_like().is_none_or(|table| table.len() != 2)
+            || current.as_table_like().is_none_or(|table| {
+                table.iter().any(|(key, item)| match key {
+                    "url" | "http_headers_helper" => false,
+                    // Codex writes `enabled = true` when the server is toggled on in its UI.
+                    "enabled" => item.as_value().and_then(|value| value.as_bool()) != Some(true),
+                    _ => true,
+                })
+            })
         {
             return Err("Codex alter-bridge MCP entry has unowned edits".into());
         }
