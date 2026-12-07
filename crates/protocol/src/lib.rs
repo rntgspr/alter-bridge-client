@@ -420,6 +420,19 @@ pub enum AdmissionMode {
     Device,
 }
 
+/// Kind of a joined context; independent of its display name and native provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextType {
+    /// A terminal coding agent; notices go through the device daemon.
+    #[default]
+    Cli,
+    /// A desktop app chat; notices go through the device daemon.
+    App,
+    /// A named assistant; notices go to its callback subscription.
+    Assistant,
+}
+
 /// One broker operation carried by a WebSocket or local request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -441,6 +454,8 @@ pub enum Command {
     Join {
         actor: Identity,
         name: String,
+        #[serde(default)]
+        context: ContextType,
     },
     Leave {
         actor: Identity,

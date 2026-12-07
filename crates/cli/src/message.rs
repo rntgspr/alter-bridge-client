@@ -98,7 +98,7 @@ fn stdin_body() -> Result<String, Exit> {
 }
 
 /// Generates a random UUID v4.
-fn uuid() -> Result<String, Exit> {
+pub(crate) fn uuid() -> Result<String, Exit> {
     let mut bytes = config::random_bytes::<16>().map_err(Exit::Failure)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;

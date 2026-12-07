@@ -5,8 +5,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use alter_bridge_protocol::{
-    Command, DeviceDisconnectResponse, DeviceSessionResponse, DeviceState, DeviceStatusResponse,
-    Identity, LocalCommand, limits,
+    Command, ContextType, DeviceDisconnectResponse, DeviceSessionResponse, DeviceState,
+    DeviceStatusResponse, Identity, LocalCommand, limits,
 };
 
 use crate::{Exit, config, ipc, session::Provider, setup, trust};
@@ -203,12 +203,12 @@ fn owned_sessions(home: &Path) -> Result<Vec<alter_bridge_protocol::Author>, Exi
 
 /// Performs explicit operator/native context control; arguments do not attest model identity.
 pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), Exit> {
-    let usage = "usage: abg connect context --provider codex|claude|opencode --id <trusted-native-id> --name <friendly-name> [--status]\nabg disconnect context --id <trusted-native-id>\nUse the native connection skill for the current chat; explicit --id is operator input, not identity attestation.\n";
+    let usage = "usage: abg connect context --provider codex|claude|opencode --id <trusted-native-id> --name <friendly-name> [--type cli|app] [--status]\nabg connect context --type assistant --name <assistant-name> [--id <id>]\nabg disconnect context --id <trusted-native-id>\nUse the native connection skill for the current chat; explicit --id is operator input, not identity attestation.\n";
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         print!("{usage}");
         return Ok(());
     }
-    let (mut id, mut name, mut provider) = (None, None, None);
+    let (mut id, mut name, mut provider, mut kind) = (None, None, None, None);
     let mut status_only = false;
     let mut values = args.iter();
     while let Some(value) = values.next() {
@@ -218,9 +218,27 @@ pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), E
             "--provider" if provider.is_none() && !leave => {
                 provider = values.next().map(String::as_str)
             }
+            "--type" if kind.is_none() && !leave => kind = values.next().map(String::as_str),
             "--status" if !status_only && !leave => status_only = true,
             _ => return Err(Exit::Usage(usage.into())),
         }
+    }
+    let context = match kind {
+        None | Some("cli") => ContextType::Cli,
+        Some("app") => ContextType::App,
+        Some("assistant") => ContextType::Assistant,
+        Some(_) => return Err(Exit::Usage(usage.into())),
+    };
+    if context == ContextType::Assistant {
+        let generated;
+        let id = match id {
+            Some(id) => id,
+            None => {
+                generated = format!("asst_{}", crate::message::uuid()?);
+                generated.as_str()
+            }
+        };
+        return join_assistant(home, id, name, status_only);
     }
     let Some(id) = id.filter(|id| Identity { id: (*id).into() }.is_valid()) else {
         println!(
@@ -288,6 +306,7 @@ pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), E
         Command::Join {
             actor: actor.clone(),
             name: name.into(),
+            context,
         },
         "join",
     )?;
@@ -299,6 +318,62 @@ pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), E
     println!(
         "{}",
         serde_json::json!({"outcome":"joined", "actor":actor, "device_connected":true, "native_configuration_installed":true, "context_registered":true})
+    );
+
+    Ok(())
+}
+
+/// Joins a named assistant context; it has no native provider and receives notices by callback.
+fn join_assistant(
+    home: &Path,
+    id: &str,
+    name: Option<&str>,
+    status_only: bool,
+) -> Result<(), Exit> {
+    let actor = Identity { id: id.into() };
+    if !actor.is_valid() {
+        return Err(Exit::Failure("assistant ID is invalid".into()));
+    }
+    let status = device_status(home, "context")?;
+    if status.state != DeviceState::Active || !status.connected {
+        println!(
+            "{}",
+            serde_json::json!({"outcome":"device_pending", "device_connected":false, "next":"invoke abg-connect-device once, then resume"})
+        );
+        return Ok(());
+    }
+    if status_only {
+        let joined = owned_sessions(home)?.iter().any(|binding| binding.id == id);
+        println!(
+            "{}",
+            serde_json::json!({"outcome":"status", "device_connected":true, "context_registered":joined, "actor":actor})
+        );
+        return Ok(());
+    }
+    let Some(name) = name.filter(|name| !name.trim().is_empty()) else {
+        println!(
+            "{}",
+            serde_json::json!({"outcome":"missing_input", "required":["friendly_name"]})
+        );
+        return Ok(());
+    };
+    let response: DeviceSessionResponse = ipc::broker_as(
+        home,
+        Command::Join {
+            actor: actor.clone(),
+            name: name.into(),
+            context: ContextType::Assistant,
+        },
+        "join",
+    )?;
+    if response.actor != actor || response.device_id != status.device_id {
+        return Err(Exit::Failure(
+            "broker returned a different context identity".into(),
+        ));
+    }
+    println!(
+        "{}",
+        serde_json::json!({"outcome":"joined", "actor":actor, "context":"assistant", "device_connected":true, "context_registered":true})
     );
 
     Ok(())

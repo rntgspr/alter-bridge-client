@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use alter_bridge_protocol::{
-    Author, Command, DirectoryResponse, Identity, MessageType, NoticeKind, Ping, SendRequest,
-    SendResponse,
+    Author, Command, ContextType, DirectoryResponse, Identity, MessageType, NoticeKind, Ping,
+    SendRequest, SendResponse,
 };
 
 use crate::{Exit, config, ipc, message, notify};
@@ -139,6 +139,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         Command::Join {
             actor: probe.identity(),
             name: probe.name.clone(),
+            context: ContextType::Cli,
         },
         "probe: join",
     )?;
