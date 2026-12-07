@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use crate::{Exit, api, config};
+use alter_bridge_protocol::{Command, DirectoryResponse};
+
+use crate::{Exit, ipc};
 
 /// Renders broker-provided data as inert terminal text.
 pub(crate) fn safe(value: &str) -> String {
@@ -20,22 +22,14 @@ pub(crate) fn safe(value: &str) -> String {
         .replace('\u{2029}', " ")
 }
 
-/// Lists participating sessions without starting a daemon or registering this terminal.
+/// Lists participating sessions through the running daemon, without registering this terminal.
 pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
     let all = match args {
         [] => false,
         [flag] if flag == "--all" => true,
         _ => return Err(Exit::Usage("usage: alter-bridge who [--all]\n".into())),
     };
-    let saved = config::load(home).map_err(Exit::Failure)?;
-    let directory = api::Client::new(&saved.url)
-        .directory(&saved.token)
-        .map_err(|error| {
-            Exit::Failure(format!(
-                "who: {}; check the broker URL and active device credentials",
-                error.public_message()
-            ))
-        })?;
+    let directory: DirectoryResponse = ipc::broker_as(home, Command::Directory {}, "who")?;
     let sessions: Vec<_> = directory
         .sessions
         .into_iter()

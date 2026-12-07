@@ -22,6 +22,7 @@ name = "alter-bridge-protocol"
 version = "0.10.3"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]

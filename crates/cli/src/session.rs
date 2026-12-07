@@ -17,7 +17,7 @@ pub(crate) enum Provider {
 }
 
 impl Provider {
-    /// Providers whose native setup the CLI manages with skills, hooks, and an MCP entry.
+    /// Providers whose native setup the CLI manages with skills and hooks.
     pub(crate) const MANAGED: [Provider; 2] = [Provider::Codex, Provider::Claude];
 
     /// Returns the provider's command-line name.
@@ -52,13 +52,13 @@ impl Provider {
             Provider::Codex => Layout {
                 skill_root: home.join(".agents"),
                 hooks: root.join("hooks.json"),
-                mcp: root.join("config.toml"),
+                config: root.join("config.toml"),
                 root,
             },
             _ => Layout {
                 skill_root: root.clone(),
                 hooks: root.join("settings.json"),
-                mcp: overridden.map_or_else(
+                config: overridden.map_or_else(
                     || home.join(".claude.json"),
                     |root| root.join(".claude.json"),
                 ),
@@ -90,8 +90,8 @@ pub(crate) struct Layout {
     pub skill_root: PathBuf,
     /// User hooks file.
     pub hooks: PathBuf,
-    /// User MCP configuration file.
-    pub mcp: PathBuf,
+    /// User configuration file that may hold a legacy alter-bridge MCP entry.
+    pub config: PathBuf,
 }
 
 /// One chat recorded by its provider.

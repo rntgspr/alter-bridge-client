@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use alter_bridge_protocol::{
-    Author, DeviceSessionRequest, Identity, MessageType, NoticeKind, Ping,
+    Author, Command, DirectoryResponse, Identity, MessageType, NoticeKind, Ping, SendRequest,
+    SendResponse,
 };
-use serde_json::json;
 
-use crate::{Exit, api, config, notify};
+use crate::{Exit, config, ipc, message, notify};
 
 /// Author ID prefix that marks a CLI-owned probe binding.
 pub(crate) const PREFIX: &str = "abg_probe_";
@@ -115,16 +115,13 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
     }
 
     let saved = config::load(home).map_err(Exit::Failure)?;
-    let client = api::Client::new(&saved.url);
     let id = nanoid()?;
 
     if local {
-        return ring_local(home, &saved, &client, reference, &id);
+        return ring_local(home, &saved, reference, &id);
     }
 
-    let directory = client
-        .directory(&saved.token)
-        .map_err(|error| Exit::Failure(format!("probe: who: {}", error.public_message())))?;
+    let directory: DirectoryResponse = ipc::broker_as(home, Command::Directory {}, "probe: who")?;
     let candidates: Vec<(Author, String)> = directory
         .sessions
         .into_iter()
@@ -137,32 +134,27 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         id: format!("{PREFIX}{id}"),
         name: format!("probe@{}", saved.device_id),
     };
-    client
-        .register_session(
-            &saved.token,
-            &DeviceSessionRequest {
-                id: probe.id.clone(),
-                name: probe.name.clone(),
-            },
-        )
-        .map_err(|error| Exit::Failure(format!("probe: join: {}", error.public_message())))?;
-
-    let outcome = send_and_wait(
+    ipc::broker(
         home,
-        &saved,
-        &client,
-        &probe,
-        &target,
-        &id,
-        &body,
-        asynchronous,
+        Command::Join {
+            actor: probe.identity(),
+            name: probe.name.clone(),
+        },
+        "probe: join",
+    )?;
+
+    let outcome = send_and_wait(home, &probe, &target, &id, body, asynchronous);
+    let left = ipc::broker(
+        home,
+        Command::Leave {
+            actor: probe.identity(),
+        },
+        "probe: leave",
     );
-    let left = client.leave_session(&saved.token, &probe.identity());
     if let Err(error) = left {
         eprintln!(
-            "alter-bridge: probe: leave {} failed: {}; run `alter-bridge disconnect context --id {}`",
-            probe.id,
-            error.public_message(),
+            "alter-bridge: {}; run `alter-bridge disconnect context --id {}`",
+            error.text(),
             probe.id
         );
     }
@@ -170,39 +162,32 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
     outcome
 }
 
-/// Sends the probe through MCP `send` and, unless asynchronous, waits for its delivered receipt.
-#[allow(clippy::too_many_arguments)]
+/// Sends the probe through the daemon and, unless asynchronous, waits for its delivered receipt.
 fn send_and_wait(
     home: &Path,
-    saved: &config::Config,
-    client: &api::Client,
     probe: &Author,
     target: &Author,
     id: &str,
-    body: &str,
+    body: String,
     asynchronous: bool,
 ) -> Result<(), Exit> {
     let message_id = format!("probe-{id}");
-    let sent = client
-        .mcp_tool(
-            &saved.token,
-            "send",
-            json!({
-                "actor": probe.identity(),
-                "to": target.identity(),
-                "message_id": message_id,
-                "type": MessageType::Message,
-                "body": body,
-            }),
-        )
-        .map_err(|error| Exit::Failure(format!("probe: send: {error}")))?;
+    let sent: SendResponse = ipc::broker_as(
+        home,
+        Command::Send(SendRequest {
+            actor: probe.identity(),
+            to: target.identity(),
+            message_id: message_id.clone(),
+            message_type: MessageType::Message,
+            thread: None,
+            in_reply_to: None,
+            body,
+        }),
+        "probe: send",
+    )?;
     println!(
         "sent {message_id} to {} ({}) as {} room {} position {}",
-        target.name,
-        target.id,
-        probe.id,
-        sent["room"].as_str().unwrap_or("?"),
-        sent["position"]
+        target.name, target.id, probe.id, sent.room, sent.position
     );
     if asynchronous {
         return Ok(());
@@ -234,21 +219,8 @@ fn send_and_wait(
 }
 
 /// Rings one binding owned by this device directly, without any broker write.
-fn ring_local(
-    home: &Path,
-    saved: &config::Config,
-    client: &api::Client,
-    reference: &str,
-    id: &str,
-) -> Result<(), Exit> {
-    let owned = client
-        .sessions(&saved.token)
-        .map_err(|error| Exit::Failure(format!("probe: sessions: {}", error.public_message())))?;
-    let candidates: Vec<(Author, String)> = owned
-        .into_iter()
-        .filter(|binding| !is_probe(&binding.id))
-        .map(|binding| (binding, saved.device_id.clone()))
-        .collect();
+fn ring_local(home: &Path, saved: &config::Config, reference: &str, id: &str) -> Result<(), Exit> {
+    let candidates = message::owned(home, "probe: sessions")?;
     let target = resolve("probe", reference, &candidates).map_err(|error| match error {
         Exit::Failure(message) => Exit::Failure(format!("{message} on this device (--local)")),
         other => other,

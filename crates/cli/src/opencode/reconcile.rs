@@ -1,14 +1,14 @@
-//! Daemon-side OpenCode reconciliation: runtime MCP registration and one actor announcement per live session.
+//! Daemon-side OpenCode reconciliation: one actor announcement per live session.
 
 use std::path::Path;
 
 use alter_bridge_protocol::Author;
 use serde_json::json;
 
-use super::{mcp, session, setup};
+use super::{session, setup};
 
-/// Keeps the runtime MCP server registered and announces each newly seen live session's trusted actor once per daemon run.
-pub(crate) fn reconcile(home: &Path, broker: &str, token: &str, live: &[Author]) -> Vec<String> {
+/// Announces each newly seen live session's trusted actor and CLI commands once per daemon run.
+pub(crate) fn reconcile(home: &Path, live: &[Author]) -> Vec<String> {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
 
@@ -18,9 +18,6 @@ pub(crate) fn reconcile(home: &Path, broker: &str, token: &str, live: &[Author])
         return Vec::new();
     }
     let mut errors = Vec::new();
-    if let Err(error) = mcp::ensure(home, broker, token) {
-        errors.push(format!("OpenCode MCP registration failed: {error}"));
-    }
     let announced = ANNOUNCED.get_or_init(|| Mutex::new(HashSet::new()));
     for author in live
         .iter()
@@ -30,8 +27,9 @@ pub(crate) fn reconcile(home: &Path, broker: &str, token: &str, live: &[Author])
             continue;
         }
         let text = format!(
-            "alter-bridge trusted current actor: {}",
-            json!({"id": author.id})
+            "alter-bridge trusted current actor: {}\n{}",
+            json!({"id": author.id}),
+            crate::hook::commands(&author.id)
         );
         match session::synthetic(home, &author.id, &text, "alter-bridge actor", false) {
             Ok(()) => {

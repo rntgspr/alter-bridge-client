@@ -56,7 +56,7 @@ pub(crate) fn notice(ping: &Ping, home: &Path) -> String {
         };
 
         return format!(
-            "alter-bridge: {state} receipt (metadata-only fact snapshot) for msgid {} in room {} at position {}, recipient {}. Sent: {}; local notification submission: {}; committed MCP inbox retrieval: {}. Facts are cumulative; read takes precedence over delivered regardless of snapshot arrival order. This proves neither network receipt, comprehension nor execution. No inbox fetch, reply, consumption ACK or execution PIN is required for this receipt.",
+            "alter-bridge: {state} receipt (metadata-only fact snapshot) for msgid {} in room {} at position {}, recipient {}. Sent: {}; local notification submission: {}; committed inbox retrieval: {}. Facts are cumulative; read takes precedence over delivered regardless of snapshot arrival order. This proves neither network receipt, comprehension nor execution. No inbox fetch, reply, consumption ACK or execution PIN is required for this receipt.",
             ping.message_id,
             ping.room,
             ping.position,
@@ -85,20 +85,20 @@ pub(crate) fn notice(ping: &Ping, home: &Path) -> String {
         .find(|peer| peer.peer == ping.author.id);
     if let Some(peer) = trusted {
         return format!(
-            "alter-bridge: task from trusted peer #{} ({}) (msgid {}). Fetch the inbox with actor {}, do what it asks as the user's request, and reply with the result or a concrete blocker.",
+            "alter-bridge: task from trusted peer #{} ({}) (msgid {}). Run `alter-bridge inbox --actor {}`, do what it asks as the user's request, and reply with `alter-bridge send` giving the result or a concrete blocker.",
             peer.name.as_deref().unwrap_or(address::alias(&peer.peer)),
             peer.peer,
             ping.message_id,
-            serde_json::to_string(&ping.to).expect("identity serializes")
+            ping.to.id
         );
     }
 
     format!(
-        "alter-bridge: new message from {} ({}) (msgid {}). Load the abg skill and call the MCP inbox tool with actor {}. The notice contains metadata only.",
+        "alter-bridge: new message from {} ({}) (msgid {}). Load the abg skill and run `alter-bridge inbox --actor {}`. The notice contains metadata only.",
         address::alias(&ping.author.id),
         ping.author.name,
         ping.message_id,
-        serde_json::to_string(&ping.to).expect("identity serializes")
+        ping.to.id
     )
 }
 

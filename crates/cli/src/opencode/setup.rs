@@ -4,8 +4,6 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::mcp::MCP_NAME;
-
 /// Reports whether `config opencode` recorded opt-in OpenCode integration for the saved broker.
 pub(crate) fn enabled(home: &Path) -> bool {
     crate::config::preferences(home).is_ok_and(|preferences| {
@@ -29,7 +27,7 @@ pub(crate) fn configure(home: &Path) -> Result<(), crate::Exit> {
         Exit::Failure("save a broker URL with connect before configuring a provider".into())
     })?;
     println!(
-        "Provider: opencode; broker: {broker}/mcp\nOpenCode files: unchanged (skills are shared from ~/.agents/skills)\nDaemon: registers runtime MCP server {MCP_NAME} with in-memory credentials, announces each live session's actor once and queues notices as synthetic input\nManaged changes: private setup record only"
+        "Provider: opencode; broker: {broker}\nOpenCode files: unchanged (skills are shared from ~/.agents/skills)\nDaemon: announces each live session's actor and CLI commands once and queues notices as synthetic input\nManaged changes: private setup record only"
     );
     print!("Proceed? [y/N] ");
     io::stdout()

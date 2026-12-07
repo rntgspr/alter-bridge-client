@@ -2,12 +2,11 @@
 
 use std::path::Path;
 
-use alter_bridge_protocol::Author;
-use serde_json::json;
+use alter_bridge_protocol::Command;
 
-use crate::{Exit, api, config, probe, who};
+use crate::{Exit, ipc, message, probe, who};
 
-/// Parses `<actor>`, resolves it to an owned binding, and calls the MCP `hold` or `release` tool.
+/// Parses `<actor>`, resolves it among owned bindings, and sends `hold` or `release` to the daemon.
 pub(crate) fn run(tool: &str, args: &[String], home: &Path) -> Result<(), Exit> {
     let [reference] = args else {
         return Err(Exit::Usage(format!(
@@ -18,36 +17,21 @@ pub(crate) fn run(tool: &str, args: &[String], home: &Path) -> Result<(), Exit> 
         return Err(Exit::Usage(format!("usage: alter-bridge {tool} <actor>\n")));
     }
 
-    let saved = config::load(home).map_err(Exit::Failure)?;
-    let client = api::Client::new(&saved.url);
-
-    let directory = client.directory(&saved.token).map_err(|error| {
-        Exit::Failure(format!(
-            "{tool}: who: {}; check the broker URL and active device credentials",
-            error.public_message()
-        ))
+    let candidates = message::owned(home, tool)?;
+    let target = probe::resolve(tool, reference, &candidates).map_err(|error| match error {
+        Exit::Failure(message) => Exit::Failure(format!(
+            "{message} among chats owned by this device; only its own device can {tool} it"
+        )),
+        other => other,
     })?;
-    let candidates: Vec<(Author, String)> = directory
-        .sessions
-        .into_iter()
-        .filter(|entry| !probe::is_probe(&entry.binding.id))
-        .map(|entry| (entry.binding, entry.device_id))
-        .collect();
-    let target = probe::resolve(tool, reference, &candidates)?;
 
-    let owned = candidates
-        .iter()
-        .any(|(binding, device)| binding.id == target.id && *device == saved.device_id);
-    if !owned {
-        return Err(Exit::Failure(format!(
-            "{tool}: {} is not owned by this device; only its own device can {tool} it",
-            target.id
-        )));
-    }
-
-    let result = client
-        .mcp_tool(&saved.token, tool, json!({ "actor": target.identity() }))
-        .map_err(|error| Exit::Failure(format!("{tool}: {error}")))?;
+    let actor = target.identity();
+    let command = if tool == "hold" {
+        Command::Hold { actor }
+    } else {
+        Command::Release { actor }
+    };
+    let result = ipc::broker(home, command, tool)?;
     println!(
         "{} ({}) held: {}",
         who::safe(&target.name),

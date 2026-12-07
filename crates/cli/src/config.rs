@@ -486,9 +486,41 @@ pub(crate) fn preferences(home: &Path) -> Result<ConfigFile, String> {
     decode(original.as_ref())
 }
 
+/// Prints saved preferences as JSON without secrets, the daemon or the network.
+pub(crate) fn show(args: &[String], home: &Path) -> Result<(), crate::Exit> {
+    if !args.is_empty() {
+        return Err(crate::Exit::Usage(
+            "usage: alter-bridge config show\n".into(),
+        ));
+    }
+    let file = preferences(home).map_err(crate::Exit::Failure)?;
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "path": path(home),
+            "url": file.url,
+            "device_id": file.device_id,
+            "enrolled": file.token.is_some(),
+        })
+    );
+
+    Ok(())
+}
+
 /// Loads a complete registration without filesystem or network mutation.
 pub fn load(home: &Path) -> Result<Config, String> {
     preferences(home)?.connected()
+}
+
+/// Returns `N` random bytes from operating-system randomness.
+pub(crate) fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+    let mut bytes = [0u8; N];
+    File::open("/dev/urandom")
+        .and_then(|mut source| source.read_exact(&mut bytes))
+        .map_err(|_| "operating-system randomness unavailable".to_string())?;
+
+    Ok(bytes)
 }
 
 /// Generates an unbiased eight-character device label from operating-system randomness.

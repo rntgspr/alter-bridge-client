@@ -1,22 +1,23 @@
-//! `daemon`: holds the notification WebSocket, rings local recipients, and reports each outcome.
+//! `daemon`: owns the broker WebSocket and the local socket, rings local recipients, and reports each outcome.
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::{File, TryLockError};
-use std::io::{ErrorKind, Read, Seek, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use alter_bridge_protocol::{
-    Author, ClientFrame, DaemonAdvertisement, ErrorBody, ErrorCode, Ping, ServerFrame, limits,
+    Author, ClientFrame, Command, DaemonAdvertisement, DeviceConnectResponse, ErrorCode,
+    LocalCommand, Outcome, PROTOCOL_VERSION, Ping, ServerFrame, limits,
 };
-use tungstenite::stream::MaybeTlsStream;
-use tungstenite::{Message, WebSocket, client_tls_with_config};
+use serde_json::json;
 
 use crate::config::{self, Config};
-use crate::{Exit, api::Client, launchd, notify, session};
+use crate::transport::{self, Exchange, Link, Reply, Requests, Socket, failure};
+use crate::{Exit, ipc, launchd, notify, session};
 
 /// Initial ceiling for the randomized reconnect delay.
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
@@ -27,11 +28,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// Peer silence after which the socket is no longer live.
 const READ_TIMEOUT: Duration = Duration::from_secs(limits::PEER_SILENCE_SECS);
 
-/// Time each step of TCP connect, TLS, and the WebSocket upgrade may block.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Longest wait on the socket before finished pings are reported.
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Pause between configuration checks while no usable credential exists.
+const IDLE_POLL: Duration = Duration::from_millis(250);
 
 /// Time `daemon stop` waits for the daemon to release its lock.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,9 +41,6 @@ const ACCEPTED_MEMORY: usize = 1024;
 const RING_WORKERS: usize = 4;
 const RING_QUEUE: usize = 64;
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Notification socket of one connection.
-type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
 /// Ring queue and its bookkeeping, shared by every connection of this daemon.
 struct Ringer {
@@ -166,118 +161,8 @@ pub(crate) fn observed_state(home: &Path) -> Option<String> {
     running_daemon(home).map(|(_, state)| state)
 }
 
-/// Opens a TCP connection to the first reachable address of the host, bounded by the handshake timeout.
-fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
-    let addresses = (host, port)
-        .to_socket_addrs()
-        .map_err(|error| format!("cannot resolve {host}: {error}"))?;
-    let mut failure = format!("{host} resolved to no address");
-
-    for address in addresses {
-        match TcpStream::connect_timeout(&address, HANDSHAKE_TIMEOUT) {
-            Ok(stream) => return Ok(stream),
-            Err(error) => failure = error.to_string(),
-        }
-    }
-
-    Err(format!("cannot connect: {failure}"))
-}
-
-/// Opens only the saved device endpoint with native TLS verification and no redirect following.
-fn connect(config: &Config) -> Result<Socket, String> {
-    let base = config
-        .url
-        .strip_prefix("https://")
-        .map(|rest| ("wss", rest))
-        .or_else(|| config.url.strip_prefix("http://").map(|rest| ("ws", rest)))
-        .ok_or("invalid saved broker URL")?;
-    let uri: tungstenite::http::Uri = format!("{}://{}/device/ws", base.0, base.1)
-        .parse()
-        .map_err(|_| "invalid saved broker URL")?;
-    let host = uri
-        .host()
-        .ok_or("saved broker has no host")?
-        .trim_matches(&['[', ']'][..])
-        .to_string();
-    let port = uri
-        .port_u16()
-        .unwrap_or(if base.0 == "wss" { 443 } else { 80 });
-    let authority = uri.authority().expect("URI has host").as_str().to_string();
-    let stream = connect_tcp(&host, port)?;
-    stream
-        .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
-        .map_err(|_| "cannot set handshake timeout")?;
-    stream
-        .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
-        .map_err(|_| "cannot set handshake timeout")?;
-    let request = tungstenite::http::Request::builder()
-        .uri(uri)
-        .header("Host", authority)
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "websocket")
-        .header("Sec-WebSocket-Version", "13")
-        .header(
-            "Sec-WebSocket-Key",
-            tungstenite::handshake::client::generate_key(),
-        )
-        .header("Authorization", format!("Bearer {}", config.token))
-        .body(())
-        .map_err(|_| "cannot prepare device upgrade")?;
-    let limits_config = tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(limits::WEBSOCKET_FRAME_BYTES))
-        .max_frame_size(Some(limits::WEBSOCKET_FRAME_BYTES));
-    let (mut socket, _) = client_tls_with_config(request, stream, Some(limits_config), None)
-        .map_err(|error| match error {
-            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(response)) => {
-                let code = response
-                    .body()
-                    .as_ref()
-                    .filter(|body| body.len() <= 4096)
-                    .and_then(|body| serde_json::from_slice::<ErrorBody>(body).ok())
-                    .map(|body| body.error.code);
-                match code {
-                    Some(ErrorCode::DeviceBusy) => {
-                        "device_busy: another daemon owns the live socket".into()
-                    }
-                    Some(code) => format!(
-                        "device upgrade refused with status {} ({code:?})",
-                        response.status().as_u16()
-                    ),
-                    None => format!(
-                        "device upgrade refused with status {}",
-                        response.status().as_u16()
-                    ),
-                }
-            }
-            _ => "device upgrade failed: transport or TLS error".into(),
-        })?;
-    match socket.get_mut() {
-        MaybeTlsStream::Plain(stream) => {
-            stream
-                .set_read_timeout(Some(POLL_INTERVAL))
-                .map_err(|_| "cannot set socket timeout")?;
-            stream
-                .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
-                .map_err(|_| "cannot set socket timeout")?;
-        }
-        MaybeTlsStream::NativeTls(stream) => {
-            stream
-                .get_ref()
-                .set_read_timeout(Some(POLL_INTERVAL))
-                .map_err(|_| "cannot set socket timeout")?;
-            stream
-                .get_ref()
-                .set_write_timeout(Some(HANDSHAKE_TIMEOUT))
-                .map_err(|_| "cannot set socket timeout")?;
-        }
-        _ => return Err("unsupported TLS stream".into()),
-    }
-
-    Ok(socket)
-}
-
 /// Starts the ring workers, which outlive every connection of this daemon.
-fn start_ringer(home: &Path) -> Ringer {
+fn start_ringer(home: &Path, link: &Link) -> Ringer {
     let (jobs, queued) = mpsc::sync_channel::<(u64, Ping)>(RING_QUEUE);
     let (reports, outcomes) = mpsc::channel();
     let queued = Arc::new(Mutex::new(queued));
@@ -288,31 +173,23 @@ fn start_ringer(home: &Path) -> Ringer {
         let reports = reports.clone();
         let home = home.to_path_buf();
         let epoch = Arc::clone(&epoch);
+        let link = link.clone();
 
         std::thread::spawn(move || {
             loop {
                 let next = queued.lock().expect("ring queue lock").recv();
                 let Ok((job_epoch, ping)) = next else { return };
-                if epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch {
+                if epoch.load(Ordering::Acquire) != job_epoch {
                     continue;
                 }
-                let outcome = if epoch.load(std::sync::atomic::Ordering::Acquire) != job_epoch {
-                    continue;
-                } else {
-                    config::load(&home).and_then(|saved| {
-                        let joined =
-                            crate::api::Client::with_timeout(&saved.url, Duration::from_secs(2))
-                                .sessions(&saved.token)
-                                .map_err(|error| error.public_message())?;
-                        if !joined.iter().any(|binding| binding.id == ping.to.id) {
-                            return Err(
-                                "recipient context has left; local delivery cancelled".into()
-                            );
-                        }
 
-                        notify::ring(&home, &ping)
-                    })
-                };
+                let outcome = owned_sessions(&link).and_then(|joined| {
+                    if !joined.iter().any(|binding| binding.id == ping.to.id) {
+                        return Err("recipient context has left; local delivery cancelled".into());
+                    }
+
+                    notify::ring(&home, &ping)
+                });
 
                 if reports.send((job_epoch, ping, outcome)).is_err() {
                     return;
@@ -369,7 +246,7 @@ fn accept_ping(ringer: &mut Ringer, ping: Ping, active: &HashSet<String>) -> Opt
     }
 
     ringer.in_flight.insert(notification_id);
-    let epoch = ringer.epoch.load(std::sync::atomic::Ordering::Acquire);
+    let epoch = ringer.epoch.load(Ordering::Acquire);
     if ringer.jobs.try_send((epoch, ping.clone())).is_err() {
         ringer.in_flight.remove(&ping.notification_id);
         return Some(ClientFrame::PingFail {
@@ -413,36 +290,38 @@ fn report_outcome(ringer: &mut Ringer, ping: &Ping, outcome: Result<(), String>)
     }
 }
 
-/// Sends one client frame; an error is the reason the connection ended.
-fn send_frame(socket: &mut Socket, frame: &ClientFrame) -> Result<(), String> {
-    let text = serde_json::to_string(frame).expect("client frames serialize");
-
-    socket
-        .send(Message::text(text))
-        .map_err(|error| format!("connection lost while reporting a ping: {error}"))
-}
-
-/// Serves one connection until it ends, reading the socket while pings are rung; returns why it ended.
+/// Serves one connection until it ends, multiplexing requests, notices and pings; returns why it ended.
 fn serve(
     socket: &mut Socket,
+    exchange: &mut Exchange,
     ringer: &mut Ringer,
     config: &Config,
     updates: &mpsc::Receiver<Result<(Config, DaemonAdvertisement), String>>,
-    advertisement: DaemonAdvertisement,
+    stop: &AtomicBool,
 ) -> (String, bool) {
     let mut last_heard = Instant::now();
     let mut active = HashSet::new();
     let mut last_refresh = Instant::now();
-    if let Err(ended) = send_frame(
-        socket,
-        &ClientFrame::Advertise {
-            daemon: advertisement,
-        },
-    ) {
+    let empty = DaemonAdvertisement {
+        id: config.device_id.clone(),
+        name: config.device_id.clone(),
+        sessions: Vec::new(),
+    };
+    if let Err(ended) = transport::send(socket, &ClientFrame::Advertise { daemon: empty }) {
         return (ended, false);
     }
 
     loop {
+        if stop.load(Ordering::Acquire) {
+            let _ = socket.close(None);
+            return ("daemon stopping".into(), false);
+        }
+
+        if let Err(ended) = exchange.send_queued(socket) {
+            return (ended, false);
+        }
+        exchange.expire();
+
         loop {
             let update = match updates.try_recv() {
                 Ok(update) => update,
@@ -454,9 +333,7 @@ fn serve(
             let (current, advertisement) = match update {
                 Ok(update) => update,
                 Err(error) => {
-                    ringer
-                        .epoch
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    ringer.epoch.fetch_add(1, Ordering::AcqRel);
                     let _ = socket.close(None);
                     return (error, false);
                 }
@@ -465,9 +342,7 @@ fn serve(
                 || current.token != config.token
                 || current.device_id != config.device_id
             {
-                ringer
-                    .epoch
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                ringer.epoch.fetch_add(1, Ordering::AcqRel);
                 let _ = socket.close(None);
                 return ("credentials or server changed".into(), false);
             }
@@ -477,7 +352,7 @@ fn serve(
                 .map(|identity| identity.id.clone())
                 .collect();
             last_refresh = Instant::now();
-            if let Err(ended) = send_frame(
+            if let Err(ended) = transport::send(
                 socket,
                 &ClientFrame::Advertise {
                     daemon: advertisement,
@@ -493,133 +368,327 @@ fn serve(
                 name: config.device_id.clone(),
                 sessions: Vec::new(),
             };
-            if let Err(ended) = send_frame(socket, &ClientFrame::Advertise { daemon: empty }) {
+            if let Err(ended) = transport::send(socket, &ClientFrame::Advertise { daemon: empty }) {
                 return (ended, false);
             }
         }
         while let Ok((epoch, ping, outcome)) = ringer.outcomes.try_recv() {
-            if epoch != ringer.epoch.load(std::sync::atomic::Ordering::Acquire) {
+            if epoch != ringer.epoch.load(Ordering::Acquire) {
                 continue;
             }
             let frame = report_outcome(ringer, &ping, outcome);
 
-            if let Err(ended) = send_frame(socket, &frame) {
+            if let Err(ended) = transport::send(socket, &frame) {
                 return (ended, false);
             }
         }
 
-        let received = socket.read();
-        let timed_out = matches!(
-            &received,
-            Err(tungstenite::Error::Io(error))
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-        );
-
-        if timed_out {
-            if last_heard.elapsed() >= READ_TIMEOUT {
-                return (
-                    format!("connection lost: silent for {}s", READ_TIMEOUT.as_secs()),
-                    false,
-                );
-            }
-
-            continue;
-        }
-        last_heard = Instant::now();
-
-        let text = match received {
-            Ok(Message::Text(text)) => text,
-            Ok(Message::Close(frame)) => {
-                let code = frame.map(|frame| u16::from(frame.code));
-                if code == Some(4003) {
-                    ringer
-                        .epoch
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                }
-
-                return (
-                    format!("closed by the server with code {}", code.unwrap_or(1000)),
-                    code == Some(4003),
-                );
-            }
-            Ok(Message::Ping(payload)) => {
-                if socket.send(Message::Pong(payload)).is_err() {
-                    return ("pong failed".into(), false);
+        let frame = match transport::read(socket) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => {
+                if last_heard.elapsed() >= READ_TIMEOUT {
+                    return (
+                        format!("connection lost: silent for {}s", READ_TIMEOUT.as_secs()),
+                        false,
+                    );
                 }
                 continue;
             }
-            Ok(_) => continue,
-            Err(error) => return (format!("connection lost: {error}"), false),
+            Err(ended) if ended.contains("code 4003") => {
+                ringer.epoch.fetch_add(1, Ordering::AcqRel);
+                return (ended, true);
+            }
+            Err(ended) if ended.starts_with("unreadable") => {
+                last_heard = Instant::now();
+                log(&format!("ignored an {ended}"));
+                continue;
+            }
+            Err(ended) => return (ended, false),
         };
+        last_heard = Instant::now();
 
-        let reply = match serde_json::from_str::<ServerFrame>(&text) {
-            Ok(ServerFrame::Ping(ping)) => accept_ping(ringer, ping, &active),
-            Ok(ServerFrame::Error {
+        let reply = match frame {
+            ServerFrame::Ping(ping) => accept_ping(ringer, ping, &active),
+            ServerFrame::Response { id, outcome } => {
+                exchange.resolve(&id, outcome);
+                None
+            }
+            ServerFrame::Error {
                 code,
                 notification_id,
-            }) => {
+            } => {
                 if matches!(code, ErrorCode::DeviceRevoked | ErrorCode::Unauthenticated) {
-                    ringer
-                        .epoch
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    ringer.epoch.fetch_add(1, Ordering::AcqRel);
 
                     return ("server rejected device credentials".into(), true);
                 }
                 log(&format!(
                     "server rejected a frame: {code:?} (notification {notification_id:?})"
                 ));
-                continue;
+                None
             }
-            Err(error) => {
-                log(&format!("ignored an unreadable server frame: {error}"));
-                continue;
-            }
+            ServerFrame::Welcome { .. } => None,
         };
 
         if let Some(frame) = reply
-            && let Err(ended) = send_frame(socket, &frame)
+            && let Err(ended) = transport::send(socket, &frame)
         {
             return (ended, false);
         }
     }
 }
 
-/// Runs the sole device socket and reloads saved credentials across reconnects.
+/// Daemon facts shared with local request handlers.
+struct Shared {
+    home: PathBuf,
+    link: Link,
+    state: Mutex<&'static str>,
+}
+
+impl Shared {
+    /// Records the connection state for `daemon_status` and the lock file.
+    fn set_state(&self, lock: &mut File, state: &'static str) {
+        *self.state.lock().expect("state lock") = state;
+        write_state(lock, state);
+    }
+}
+
+/// Runs a blocking bootstrap operation off the local reader thread.
+fn spawn_reply(reply: Reply, work: impl FnOnce() -> Outcome + Send + 'static) {
+    std::thread::spawn(move || reply(work()));
+}
+
+/// Answers one local command: daemon facts, enrollment, bootstrap probes, or the device link.
+fn handle_local(shared: &Shared, command: LocalCommand, reply: Reply) {
+    let preferences = config::preferences(&shared.home);
+    let url = preferences.as_ref().ok().and_then(|file| file.url.clone());
+    let enrolled = preferences.as_ref().is_ok_and(|file| file.token.is_some());
+
+    let command = match command {
+        LocalCommand::DaemonStatus {} => {
+            let state = *shared.state.lock().expect("state lock");
+            return reply(Outcome::Ok(json!({
+                "state": state,
+                "pid": std::process::id(),
+                "version": PROTOCOL_VERSION,
+            })));
+        }
+        LocalCommand::Enroll {
+            server_url,
+            code,
+            device_id,
+        } => {
+            let home = shared.home.clone();
+            return spawn_reply(reply, move || enroll(&home, &server_url, code, device_id));
+        }
+        LocalCommand::Broker(command) => command,
+    };
+
+    match command {
+        Command::Enroll { .. } => reply(failure(
+            ErrorCode::InvalidRequest,
+            "enroll through the local enroll command",
+        )),
+        Command::Health {} | Command::Ready {} if shared.link.is_up() => {
+            shared.link.submit(command, reply)
+        }
+        Command::Health {} | Command::Ready {} | Command::Revoke { .. } => match url {
+            Some(url) => spawn_reply(reply, move || transport::bootstrap_call(&url, command)),
+            None => reply(failure(
+                ErrorCode::Unavailable,
+                "no broker URL is configured",
+            )),
+        },
+        _ if !enrolled => reply(failure(
+            ErrorCode::Unauthenticated,
+            "no saved device credentials; enroll this device first",
+        )),
+        _ if *shared.state.lock().expect("state lock") == "revoked" => reply(failure(
+            ErrorCode::DeviceRevoked,
+            "saved device credentials were revoked",
+        )),
+        command => shared.link.submit(command, reply),
+    }
+}
+
+/// Enrolls over a bootstrap connection and saves the credential atomically before any use.
+fn enroll(home: &Path, server_url: &str, code: String, device_id: String) -> Outcome {
+    if !limits::is_pairing_code(&code) || !limits::is_device_id(&device_id) {
+        return failure(
+            ErrorCode::InvalidRequest,
+            "pairing code or device ID has an invalid form",
+        );
+    }
+    let url = match config::check_url(server_url) {
+        Ok(url) => url,
+        Err(error) => return failure(ErrorCode::InvalidRequest, &error),
+    };
+    let mut transaction = match config::Transaction::open(home) {
+        Ok(transaction) => transaction,
+        Err(error) => return failure(ErrorCode::Unavailable, &error),
+    };
+    if transaction.file.token.is_some() {
+        return failure(
+            ErrorCode::DeviceExists,
+            "disconnect the saved device before enrolling again",
+        );
+    }
+
+    let command = Command::Enroll {
+        code,
+        device_id: device_id.clone(),
+    };
+    let value = match transport::bootstrap_call(&url, command) {
+        Outcome::Ok(value) => value,
+        failed => return failed,
+    };
+    let issued = match serde_json::from_value::<DeviceConnectResponse>(value) {
+        Ok(issued)
+            if issued.device_id == device_id
+                && issued.generation != 0
+                && limits::is_device_token(&issued.token)
+                && limits::is_disconnect_key(&issued.disconnect_key) =>
+        {
+            issued
+        }
+        _ => {
+            return failure(
+                ErrorCode::UnknownOutcome,
+                "invalid issuance response; the credential was not saved",
+            );
+        }
+    };
+
+    transaction.file.url = Some(url);
+    transaction.file.device_id = Some(device_id.clone());
+    transaction.file.token = Some(issued.token);
+    transaction.file.disconnect_key = Some(issued.disconnect_key);
+    if let Err(error) = transaction.save() {
+        let state = if error.written {
+            "configuration was replaced, but durability is unconfirmed"
+        } else {
+            "the issued credential is unsaved and unused; enroll again with a new code"
+        };
+        return failure(ErrorCode::Internal, &format!("{}; {state}", error.message));
+    }
+
+    Outcome::Ok(json!({
+        "device_id": device_id,
+        "generation": issued.generation,
+        "saved": true,
+    }))
+}
+
+/// Sleeps up to `pause` in short steps; returns `true` when stopping.
+fn pause(pause: Duration, stop: &AtomicBool) -> bool {
+    let until = Instant::now() + pause;
+    while Instant::now() < until {
+        if stop.load(Ordering::Acquire) {
+            return true;
+        }
+        std::thread::sleep(
+            until
+                .saturating_duration_since(Instant::now())
+                .min(IDLE_POLL),
+        );
+    }
+
+    stop.load(Ordering::Acquire)
+}
+
+/// Runs the managed daemon until the process ends.
 fn run_daemon(home: &Path) -> Result<(), Exit> {
+    run_until(home, &AtomicBool::new(false))
+}
+
+/// Takes the lock, serves the local socket before credentials exist, and runs the device link until `stop`.
+pub(crate) fn run_until(home: &Path, stop: &AtomicBool) -> Result<(), Exit> {
     let mut lock = acquire_lock(home).map_err(Exit::Failure)?;
-    let mut ringer = start_ringer(home);
+    let listener = ipc::bind(home).map_err(Exit::Failure)?;
+    let (link, requests) = transport::link();
+    let shared = Arc::new(Shared {
+        home: home.to_path_buf(),
+        link: link.clone(),
+        state: Mutex::new("starting"),
+    });
+
+    let result = std::thread::scope(|scope| {
+        let handler: ipc::Handler = {
+            let shared = Arc::clone(&shared);
+            Arc::new(move |command, reply| handle_local(&shared, command, reply))
+        };
+        scope.spawn(|| ipc::serve(listener, stop, handler));
+
+        let result = connect_loop(home, &shared, &mut lock, &link, &requests, stop);
+        if result.is_err() {
+            stop.store(true, Ordering::Release);
+        }
+        result
+    });
+
+    ipc::unbind(home);
+    result
+}
+
+/// Connects with saved credentials, reconnecting with backoff, until `stop`.
+fn connect_loop(
+    home: &Path,
+    shared: &Shared,
+    lock: &mut File,
+    link: &Link,
+    requests: &Requests,
+    stop: &AtomicBool,
+) -> Result<(), Exit> {
+    let mut ringer = start_ringer(home, link);
     let mut previous: Option<(String, String, String)> = None;
+    let mut revoked: Option<(String, String, String)> = None;
     let mut backoff = BACKOFF_MIN;
-    loop {
-        write_state(&mut lock, "disconnected");
-        let config = config::load(home).map_err(Exit::Failure)?;
+
+    while !stop.load(Ordering::Acquire) {
+        let config = match config::load(home) {
+            Ok(config) => config,
+            Err(_) => {
+                shared.set_state(lock, "unconfigured");
+                pause(IDLE_POLL, stop);
+                continue;
+            }
+        };
         let credential = (
             config.url.clone(),
             config.device_id.clone(),
             config.token.clone(),
         );
+        if revoked.as_ref() == Some(&credential) {
+            shared.set_state(lock, "revoked");
+            pause(IDLE_POLL, stop);
+            continue;
+        }
+        shared.set_state(lock, "disconnected");
+
         if previous.as_ref() != Some(&credential) {
-            ringer
-                .epoch
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            ringer.epoch.fetch_add(1, Ordering::AcqRel);
             ringer.in_flight.clear();
             ringer.accepted.clear();
             while ringer.outcomes.try_recv().is_ok() {}
-            previous = Some(credential);
+            previous = Some(credential.clone());
             backoff = BACKOFF_MIN;
         }
-        match connect(&config) {
+
+        match transport::open(&config.url, Some(&config.token)) {
             Ok(mut socket) => {
                 let connected_at = Instant::now();
-                write_state(&mut lock, "connected");
+                let mut exchange = Exchange::start(requests);
+                shared.set_state(lock, "connected");
+
                 let (updates, receiver) = mpsc::sync_channel(2);
-                let home = home.to_path_buf();
-                let discovery_config = config::load(&home).map_err(Exit::Failure)?;
+                let discovery_home = home.to_path_buf();
+                let discovery_link = link.clone();
                 let discovery_epoch = Arc::clone(&ringer.epoch);
-                let epoch = discovery_epoch.load(std::sync::atomic::Ordering::Acquire);
+                let epoch = discovery_epoch.load(Ordering::Acquire);
+                let prior = config::load(home).map_err(Exit::Failure)?;
                 std::thread::spawn(move || {
-                    while discovery_epoch.load(std::sync::atomic::Ordering::Acquire) == epoch {
-                        let result = advertisement(&home, &discovery_config);
+                    while discovery_epoch.load(Ordering::Acquire) == epoch {
+                        let result = advertisement(&discovery_home, &prior, &discovery_link);
                         if matches!(
                             updates.try_send(result),
                             Err(mpsc::TrySendError::Disconnected(_))
@@ -629,20 +698,23 @@ fn run_daemon(home: &Path) -> Result<(), Exit> {
                         std::thread::sleep(DISCOVERY_INTERVAL);
                     }
                 });
-                let empty = DaemonAdvertisement {
-                    id: config.device_id.clone(),
-                    name: config.device_id.clone(),
-                    sessions: Vec::new(),
-                };
-                let (reason, revoked) = serve(&mut socket, &mut ringer, &config, &receiver, empty);
+
+                let (reason, ended_by_revocation) = serve(
+                    &mut socket,
+                    &mut exchange,
+                    &mut ringer,
+                    &config,
+                    &receiver,
+                    stop,
+                );
+                drop(exchange);
+                ringer.epoch.fetch_add(1, Ordering::AcqRel);
                 log(&reason);
-                write_state(&mut lock, "disconnected");
-                if revoked {
-                    ringer
-                        .epoch
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    log("credentials revoked; stopping retry");
-                    return Ok(());
+                shared.set_state(lock, "disconnected");
+                if ended_by_revocation {
+                    log("credentials revoked; waiting for new credentials");
+                    revoked = Some(credential);
+                    continue;
                 }
                 if connected_at.elapsed() >= BACKOFF_MAX {
                     backoff = BACKOFF_MIN;
@@ -651,56 +723,64 @@ fn run_daemon(home: &Path) -> Result<(), Exit> {
             Err(error) => {
                 log(&error);
                 if error.contains("status 401") {
-                    ringer
-                        .epoch
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    return Ok(());
+                    ringer.epoch.fetch_add(1, Ordering::AcqRel);
+                    log("credentials refused; waiting for new credentials");
+                    revoked = Some(credential);
+                    continue;
                 }
             }
         }
-        let mut random =
-            File::open("/dev/urandom").map_err(|error| Exit::Failure(error.to_string()))?;
-        let mut bytes = [0u8; 8];
-        random
-            .read_exact(&mut bytes)
-            .map_err(|error| Exit::Failure(error.to_string()))?;
+
+        let random = config::random_bytes::<8>().map_err(Exit::Failure)?;
         let ceiling = backoff.as_millis() as u64;
-        let until = Instant::now() + Duration::from_millis(1 + u64::from_le_bytes(bytes) % ceiling);
-        while Instant::now() < until {
-            let pause = until
-                .saturating_duration_since(Instant::now())
-                .min(POLL_INTERVAL);
-            std::thread::sleep(pause);
+        let until =
+            Instant::now() + Duration::from_millis(1 + u64::from_le_bytes(random) % ceiling);
+        while Instant::now() < until && !stop.load(Ordering::Acquire) {
+            std::thread::sleep(
+                until
+                    .saturating_duration_since(Instant::now())
+                    .min(IDLE_POLL),
+            );
             if let Ok(current) = config::load(home)
                 && (current.url != config.url
                     || current.device_id != config.device_id
                     || current.token != config.token)
             {
-                ringer
-                    .epoch
-                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                ringer.epoch.fetch_add(1, Ordering::AcqRel);
                 break;
             }
         }
         backoff = (backoff * 2).min(BACKOFF_MAX);
     }
+
+    Ok(())
+}
+
+/// Returns the bindings owned by this device, through the device link.
+fn owned_sessions(link: &Link) -> Result<Vec<Author>, String> {
+    match link.call(Command::Sessions {}) {
+        Outcome::Ok(value) => serde_json::from_value(value["sessions"].clone())
+            .map_err(|_| "owned session list is unreadable".to_string()),
+        Outcome::Error(detail) => Err(detail.message),
+    }
 }
 
 /// Intersects registered bindings with current local provider activity in a background refresh.
-fn advertisement(home: &Path, prior: &Config) -> Result<(Config, DaemonAdvertisement), String> {
+fn advertisement(
+    home: &Path,
+    prior: &Config,
+    link: &Link,
+) -> Result<(Config, DaemonAdvertisement), String> {
     let config = config::load(home)?;
     if config.url != prior.url || config.device_id != prior.device_id || config.token != prior.token
     {
         return Err("credentials or server changed".into());
     }
-    let owned = Client::new(&config.url)
-        .sessions(&config.token)
+    let owned = owned_sessions(link)
         .map_err(|error| {
             log(&format!(
-                "owned session refresh failed: {}; registration may be pending",
-                error.public_message()
+                "owned session refresh failed: {error}; registration may be pending"
             ));
-            error.public_message()
         })
         .unwrap_or_default();
     let (mut local, mut discovery_errors) = session::active(home);
@@ -712,12 +792,7 @@ fn advertisement(home: &Path, prior: &Config) -> Result<(Config, DaemonAdvertise
         ),
         Err(error) => discovery_errors.push(error),
     }
-    discovery_errors.extend(crate::opencode::reconcile(
-        home,
-        &config.url,
-        &config.token,
-        &local,
-    ));
+    discovery_errors.extend(crate::opencode::reconcile(home, &local));
     for error in discovery_errors {
         log(&format!("native discovery failed: {error}"));
     }
@@ -798,16 +873,23 @@ fn stop(home: &Path) -> Result<(), Exit> {
     Ok(())
 }
 
-/// Reinstalls and reloads the launchd job, then waits briefly for an accepted device socket.
-pub(crate) fn restart(home: &Path) -> Result<(), Exit> {
-    config::load(home).map_err(Exit::Failure)?;
+/// Reinstalls and reloads the launchd job, then waits briefly until the daemon socket answers
+/// and, with saved credentials, reports an accepted device connection.
+fn restart(home: &Path) -> Result<(), Exit> {
+    let enrolled = config::preferences(home).is_ok_and(|file| file.token.is_some());
 
     stop(home)?;
     launchd::install(home)?;
 
     let deadline = Instant::now() + STOP_TIMEOUT;
     while Instant::now() < deadline {
-        if running_daemon(home).is_some_and(|(_, state)| state == "connected") {
+        let state = ipc::call(home, LocalCommand::DaemonStatus {})
+            .ok()
+            .and_then(|value| value["state"].as_str().map(str::to_string));
+        if let Some(state) = state
+            && (state == "connected" || !enrolled)
+        {
+            println!("running ({state})");
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));

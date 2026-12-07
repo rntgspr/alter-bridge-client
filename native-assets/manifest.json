@@ -3,16 +3,16 @@
   "files": {
     "native-assets/claude-hooks.json": "4688256201729ed7a5348d8477725b4a159abcf5218649dd4bcc6970bb539105",
     "native-assets/codex-hooks.json": "c5e89ef8da4d255663efe3a971f607493f494af6a4e4d59b20de4a57ab83d2a2",
-    "skills/abg-connect-context/SKILL.md": "6bf24f420db672736a0d198088a13d71bf87d8e15bf20e4ede97add4aeae50f8",
-    "skills/abg-connect-device/SKILL.md": "0d8fc40c7b38a446e5ea9d3229b166b0d782f495a48501378d06ddc149b47771",
-    "skills/abg-disconnect-context/SKILL.md": "35cef6bb86dbdadb8b24f4989897bd072df2ffa65b2db6306edce6a34183bf16",
-    "skills/abg-disconnect-device/SKILL.md": "248cc9812ef3bcac425dfc1dab9c6c118fad46eab3556ea0d321bbf61fef8618",
-    "skills/abg-doctor/SKILL.md": "793ad2416ce3777e4ea1d73f2b9e2771ef270ffcd8dc267e2f830d082b44ae36",
-    "skills/abg-hold-context/SKILL.md": "21e5078c4c2544bf794cfc6b21ca73c0c385c670c5f051a50c382e566ede78f8",
-    "skills/abg-reconnect-context/SKILL.md": "3a70e13bb841619bdef1e49e31061833220941d5c73a4e4fb402495125c24857",
-    "skills/abg-release-context/SKILL.md": "3caa9672fd5e71c926481cc0ba1eac1fdd38acbed614ac2fbda9ea47bb11a840",
+    "skills/abg-connect-context/SKILL.md": "7e7cb9056802f29028c4613abf691d3a2d41d2660dec35ec54240dafd7a46a95",
+    "skills/abg-connect-device/SKILL.md": "32489db0c8258fe3050018d7875e94a0854f1b3e55966d5765d6b5d2e4616ebc",
+    "skills/abg-disconnect-context/SKILL.md": "e87782a5398bd4d9aa2cc35f364a1828a912cc1c3e5c9bb5902ba9c35f8ad378",
+    "skills/abg-disconnect-device/SKILL.md": "6b87796291a474b108b68148f5c4b0ac62e51aa549c1baf01ed125f33185bf84",
+    "skills/abg-doctor/SKILL.md": "f6af65716d93287a4a578968b630101452c3d20194d2dbf519924f260a107c33",
+    "skills/abg-hold-context/SKILL.md": "3df242c773943d83d39cb2ea15021f26a2901f9747900abdc391c46d559c6c31",
+    "skills/abg-reconnect-context/SKILL.md": "6cd07730e4a24bba58944a05bf1fc58dd1948c3c7e9002fcf9b27dba4b8ecf06",
+    "skills/abg-release-context/SKILL.md": "dc46eb9c6d8ac4d16971bd5f7220b29907658a71456c7c7439517828feb1dc25",
     "skills/abg-trust/SKILL.md": "613daf99dbc91b92461f6507e419d2fcdcdc736f369cb0eb7835ee3477a6b34c",
-    "skills/abg-who/SKILL.md": "58d5318a692adb3bf87d2b67b7e62826442b4af14650c516733262c2328818f9",
-    "skills/abg/SKILL.md": "123db6cedc09365afeed5532287e50ba55cb55042fdb0e30bef2153082a4529e"
+    "skills/abg-who/SKILL.md": "a7f976cab07935a9b31b6848e8713974d159d5f0fba23947fca3607754ec7e06",
+    "skills/abg/SKILL.md": "97c1daf1380477f595a2e9b10503b3f0f6edd2f9424d9ac08b83587fae121a8e"
   }
 }

@@ -33,8 +33,35 @@ pub mod limits {
     /// Largest resend delay after repeated `ping_fail` frames, in seconds.
     pub const RESEND_DELAY_MAX_SECS: u64 = 60;
 
-    /// Largest WebSocket frame in either direction, in bytes.
-    pub const WEBSOCKET_FRAME_BYTES: usize = REQUEST_BODY_BYTES;
+    /// Largest WebSocket frame in either direction, in bytes; covers a fully escaped inbox page.
+    pub const WEBSOCKET_FRAME_BYTES: usize = 32 * 1_048_576;
+
+    /// Largest frame accepted on a pre-credential WebSocket, in bytes.
+    pub const BOOTSTRAP_FRAME_BYTES: usize = 4096;
+
+    /// Most requests on one pre-credential WebSocket before the server closes it.
+    pub const BOOTSTRAP_REQUESTS: usize = 4;
+
+    /// Lifetime of one pre-credential WebSocket, in seconds.
+    pub const BOOTSTRAP_SECS: u64 = 10;
+
+    /// Most unanswered requests on one WebSocket or one local socket connection.
+    pub const PENDING_REQUESTS: usize = 64;
+
+    /// Server deadline for one WebSocket request, in seconds.
+    pub const REQUEST_DEADLINE_SECS: u64 = 10;
+
+    /// Largest newline-delimited JSON frame on the daemon Unix socket, in bytes.
+    pub const IPC_FRAME_BYTES: usize = WEBSOCKET_FRAME_BYTES;
+
+    /// Most concurrent local socket connections accepted by the daemon.
+    pub const IPC_CONNECTIONS: usize = 32;
+
+    /// CLI deadline for one daemon response, in seconds; exceeds the server deadline.
+    pub const IPC_DEADLINE_SECS: u64 = 15;
+
+    /// CLI deadline for connecting to the daemon socket before `daemon_unavailable`, in seconds.
+    pub const IPC_CONNECT_SECS: u64 = 2;
 
     /// Longest `ping_fail.reason`, in bytes.
     pub const PING_FAIL_REASON_BYTES: usize = 256;
@@ -111,7 +138,7 @@ pub struct DirectoryEntry {
     pub held: bool,
 }
 
-/// Shared directory result for HTTP and MCP callers.
+/// Shared directory result of the `directory` command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectoryResponse {
     pub sessions: Vec<DirectoryEntry>,
@@ -246,7 +273,7 @@ impl MessageType {
     }
 }
 
-/// Arguments of the MCP send tool, also used by the store after actor authorization.
+/// Arguments of the `send` command, also used by the store after actor authorization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendRequest {
@@ -375,10 +402,141 @@ pub struct Ping {
     pub replay: bool,
 }
 
-/// Frame sent by the server on the notification WebSocket.
+/// Wire protocol version sent in `hello` and every local request.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Checks a request ID: 1 to `TOKEN_FIELD_CHARS` characters without control characters.
+pub fn is_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= limits::TOKEN_FIELD_CHARS
+        && !value.chars().any(char::is_control)
+}
+
+/// Authority granted to one WebSocket after `hello`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionMode {
+    Bootstrap,
+    Device,
+}
+
+/// One broker operation carried by a WebSocket or local request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Command {
+    Health {},
+    Ready {},
+    Enroll {
+        code: String,
+        device_id: String,
+    },
+    Revoke {
+        code: String,
+        device_id: String,
+        disconnect_key: String,
+    },
+    Status {},
+    Directory {},
+    Sessions {},
+    Join {
+        actor: Identity,
+        name: String,
+    },
+    Leave {
+        actor: Identity,
+    },
+    Reconnect {
+        actor: Identity,
+        previous_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    Hold {
+        actor: Identity,
+    },
+    Release {
+        actor: Identity,
+    },
+    Send(SendRequest),
+    Fetch {
+        actor: Identity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    Commit {
+        actor: Identity,
+        ack: Vec<AckEntry>,
+    },
+    InboxCheck {
+        actor: Identity,
+    },
+}
+
+impl Command {
+    /// Reports whether a pre-credential WebSocket may run this operation.
+    pub fn is_bootstrap(&self) -> bool {
+        matches!(
+            self,
+            Command::Health {}
+                | Command::Ready {}
+                | Command::Enroll { .. }
+                | Command::Revoke { .. }
+        )
+    }
+}
+
+/// Result or error of one request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Ok(serde_json::Value),
+    Error(ErrorDetail),
+}
+
+/// Operation sent from a CLI client to the daemon over the Unix socket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LocalCommand {
+    Enroll {
+        server_url: String,
+        code: String,
+        device_id: String,
+    },
+    DaemonStatus {},
+    #[serde(untagged)]
+    Broker(Command),
+}
+
+/// One newline-delimited JSON request on the daemon Unix socket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalRequest {
+    pub version: u32,
+    pub id: String,
+    pub command: LocalCommand,
+}
+
+/// One newline-delimited JSON response on the daemon Unix socket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalResponse {
+    pub id: String,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+/// Frame sent by the server on the device WebSocket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerFrame {
+    Welcome {
+        version: u32,
+        mode: AdmissionMode,
+    },
+    Response {
+        id: String,
+        #[serde(flatten)]
+        outcome: Outcome,
+    },
     Ping(Ping),
     Error {
         code: ErrorCode,
@@ -391,6 +549,13 @@ pub enum ServerFrame {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClientFrame {
+    Hello {
+        version: u32,
+    },
+    Request {
+        id: String,
+        command: Command,
+    },
     Advertise {
         daemon: DaemonAdvertisement,
     },
@@ -422,6 +587,9 @@ pub enum ErrorCode {
     DeviceNotActive,
     DeviceRevoked,
     GenerationMismatch,
+    UnsupportedVersion,
+    DaemonUnavailable,
+    UnknownOutcome,
 }
 
 /// Body of every non-2xx response.
@@ -435,4 +603,179 @@ pub struct ErrorBody {
 pub struct ErrorDetail {
     pub code: ErrorCode,
     pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Parses one JSON value into a protocol type, panicking on mismatch.
+    fn parse<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+        serde_json::from_value(value).expect("valid frame")
+    }
+
+    /// Checks the version handshake frames.
+    #[test]
+    fn hello_and_welcome_round_trip() {
+        let hello: ClientFrame = parse(json!({"type": "hello", "version": PROTOCOL_VERSION}));
+        assert!(matches!(
+            hello,
+            ClientFrame::Hello {
+                version: PROTOCOL_VERSION
+            }
+        ));
+
+        let welcome = ServerFrame::Welcome {
+            version: PROTOCOL_VERSION,
+            mode: AdmissionMode::Bootstrap,
+        };
+        let value = serde_json::to_value(&welcome).unwrap();
+        assert_eq!(
+            value,
+            json!({"type": "welcome", "version": 1, "mode": "bootstrap"})
+        );
+    }
+
+    /// Checks request correlation and operation decoding.
+    #[test]
+    fn request_frame_carries_id_and_operation() {
+        let frame: ClientFrame = parse(json!({
+            "type": "request",
+            "id": "r-1",
+            "command": {"op": "commit", "actor": {"id": "a"}, "ack": [{"room": "x", "position": 3}]}
+        }));
+        let ClientFrame::Request { id, command } = frame else {
+            panic!("request frame expected");
+        };
+        assert_eq!(id, "r-1");
+        assert!(matches!(command, Command::Commit { ref ack, .. } if ack.len() == 1));
+        assert!(!command.is_bootstrap());
+    }
+
+    /// Checks that unknown operations and fields are refused.
+    #[test]
+    fn unknown_operation_and_fields_are_refused() {
+        let unknown = serde_json::from_value::<Command>(json!({"op": "mcp_tool"}));
+        assert!(unknown.is_err());
+
+        let extra = serde_json::from_value::<Command>(json!({"op": "health", "x": 1}));
+        assert!(extra.is_err());
+    }
+
+    /// Checks the pre-credential operation allowlist.
+    #[test]
+    fn bootstrap_permits_only_pairing_and_health() {
+        let allowed = [
+            json!({"op": "health"}),
+            json!({"op": "ready"}),
+            json!({"op": "enroll", "code": "abc123", "device_id": "mac"}),
+            json!({"op": "revoke", "code": "abc123", "device_id": "mac", "disconnect_key": "k"}),
+        ];
+        for value in allowed {
+            assert!(parse::<Command>(value).is_bootstrap());
+        }
+
+        let denied = [
+            json!({"op": "directory"}),
+            json!({"op": "fetch", "actor": {"id": "a"}}),
+            json!({"op": "join", "actor": {"id": "a"}, "name": "n"}),
+            json!({"op": "send", "actor": {"id": "a"}, "to": {"id": "b"}, "message_id": "m", "body": "x"}),
+        ];
+        for value in denied {
+            assert!(!parse::<Command>(value).is_bootstrap());
+        }
+    }
+
+    /// Checks the result and error response shapes.
+    #[test]
+    fn response_outcome_is_result_or_error() {
+        let ok = ServerFrame::Response {
+            id: "r-1".into(),
+            outcome: Outcome::Ok(json!({"status": "ok"})),
+        };
+        assert_eq!(
+            serde_json::to_value(&ok).unwrap(),
+            json!({"type": "response", "id": "r-1", "ok": {"status": "ok"}})
+        );
+
+        let failed: ServerFrame = parse(json!({
+            "type": "response",
+            "id": "r-2",
+            "error": {"code": "idempotency_conflict", "message": "changed payload"}
+        }));
+        assert!(matches!(
+            failed,
+            ServerFrame::Response {
+                outcome: Outcome::Error(ErrorDetail {
+                    code: ErrorCode::IdempotencyConflict,
+                    ..
+                }),
+                ..
+            }
+        ));
+    }
+
+    /// Checks the wire spelling of transport error codes.
+    #[test]
+    fn new_error_codes_use_snake_case() {
+        for (code, text) in [
+            (ErrorCode::UnsupportedVersion, "unsupported_version"),
+            (ErrorCode::DaemonUnavailable, "daemon_unavailable"),
+            (ErrorCode::UnknownOutcome, "unknown_outcome"),
+        ] {
+            assert_eq!(serde_json::to_value(code).unwrap(), json!(text));
+        }
+    }
+
+    /// Checks local socket request and response shapes.
+    #[test]
+    fn local_request_wraps_broker_and_daemon_commands() {
+        let enroll: LocalRequest = parse(json!({
+            "version": 1,
+            "id": "c-1",
+            "command": {"op": "enroll", "server_url": "wss://h/device/ws", "code": "abc123", "device_id": "mac"}
+        }));
+        assert!(matches!(enroll.command, LocalCommand::Enroll { .. }));
+
+        let broker: LocalRequest = parse(json!({
+            "version": 1,
+            "id": "c-2",
+            "command": {"op": "fetch", "actor": {"id": "a"}, "limit": 10}
+        }));
+        assert!(matches!(
+            broker.command,
+            LocalCommand::Broker(Command::Fetch { .. })
+        ));
+
+        let reply = LocalResponse {
+            id: "c-2".into(),
+            outcome: Outcome::Error(ErrorDetail {
+                code: ErrorCode::DaemonUnavailable,
+                message: "daemon is not running".into(),
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap(),
+            json!({"id": "c-2", "error": {"code": "daemon_unavailable", "message": "daemon is not running"}})
+        );
+    }
+
+    /// Checks request ID validation.
+    #[test]
+    fn request_ids_are_bounded_tokens() {
+        assert!(is_request_id("c-0f3a"));
+        assert!(!is_request_id(""));
+        assert!(!is_request_id("bad\nid"));
+        assert!(!is_request_id(&"x".repeat(limits::TOKEN_FIELD_CHARS + 1)));
+    }
+
+    /// Checks that frame and deadline limits are consistent.
+    #[test]
+    fn frame_limits_cover_largest_inbox_page() {
+        assert!(limits::WEBSOCKET_FRAME_BYTES > 6 * limits::INBOX_CONTENT_BYTES);
+        assert_eq!(limits::IPC_FRAME_BYTES, limits::WEBSOCKET_FRAME_BYTES);
+        assert!(limits::BOOTSTRAP_FRAME_BYTES < limits::REQUEST_BODY_BYTES);
+        assert!(limits::IPC_DEADLINE_SECS > limits::REQUEST_DEADLINE_SECS);
+    }
 }

@@ -4,11 +4,11 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use alter_bridge_protocol::{DeviceInboxCheckRequest, Identity};
+use alter_bridge_protocol::{Author, Command, Identity, InboxCheckResponse, LocalCommand};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{Exit, api::Client, config, notify, session, trust};
+use crate::{Exit, describe, ipc, notify, session, trust};
 
 const HOOK_USAGE: &str = "usage: alter-bridge hook codex|claude [--register-only]\n";
 const HOOK_BYTES: u64 = 64 * 1024;
@@ -59,6 +59,8 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         "alter-bridge trusted current actor: {}",
         serde_json::to_string(&actor).expect("identity serializes")
     );
+    context.push('\n');
+    context.push_str(&commands(&actor.id));
     push_trusted(home, &actor.id, &mut context);
 
     if register_only {
@@ -68,25 +70,28 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
 
     let started = Instant::now();
     let outcome = (|| -> Result<Option<String>, String> {
-        let saved = config::load(home)?;
-        let joined = Client::with_timeout(&saved.url, NETWORK_BUDGET)
-            .sessions(&saved.token)
-            .map_err(|error| error.public_message())?;
-        if !joined.iter().any(|binding| binding.id == actor.id) {
+        #[derive(Deserialize)]
+        struct Sessions {
+            sessions: Vec<Author>,
+        }
+
+        let call = |command: Command| {
+            let remaining = NETWORK_BUDGET.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err("metadata check timed out".to_string());
+            }
+            ipc::call_within(home, LocalCommand::Broker(command), remaining)
+                .map_err(|error| describe(&error))
+        };
+        let joined: Sessions = serde_json::from_value(call(Command::Sessions {})?)
+            .map_err(|_| "daemon returned an unexpected sessions shape".to_string())?;
+        if !joined.sessions.iter().any(|binding| binding.id == actor.id) {
             return Ok(None);
         }
-        let remaining = NETWORK_BUDGET.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Err("metadata check timed out".into());
-        }
-        let response = Client::with_timeout(&saved.url, remaining)
-            .inbox_check(
-                &saved.token,
-                &DeviceInboxCheckRequest {
-                    actor: actor.clone(),
-                },
-            )
-            .map_err(|error| error.public_message())?;
+        let response: InboxCheckResponse = serde_json::from_value(call(Command::InboxCheck {
+            actor: actor.clone(),
+        })?)
+        .map_err(|_| "daemon returned an unexpected inbox check shape".to_string())?;
         match response.ping {
             Some(ping) if ping.to == actor => Ok(Some(notify::notice(&ping, home))),
             Some(_) => Err("server returned another recipient's notice".into()),
@@ -102,6 +107,13 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
     print_context(expected_event, &context);
 
     Ok(())
+}
+
+/// Returns this chat's `--actor` value and the CLI commands that read and send its messages.
+pub(crate) fn commands(actor: &str) -> String {
+    format!(
+        "alter-bridge commands for this chat (use --actor {actor}): read and consume `alter-bridge inbox --actor {actor}`; preview `alter-bridge peek --actor {actor}`; send `alter-bridge send <recipient> <body> --actor {actor}`; list `alter-bridge who`."
+    )
 }
 
 /// Appends the trusted-peers and rule lines when the actor has unexpired trusted peers, and the closing-window line.

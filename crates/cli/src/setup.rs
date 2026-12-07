@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use toml_edit::{value, DocumentMut, Item, Table};
+use toml_edit::{DocumentMut, Item};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::session::{Layout, Provider};
-use crate::{config, Exit};
+use crate::{Exit, config};
 
 const OWNER: &str = "rntgspr/alter-bridge-client";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -31,7 +31,8 @@ struct Record {
     version: String,
     tag: String,
     broker: String,
-    mcp_entry_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp_entry_sha256: Option<String>,
     files: BTreeMap<String, String>,
 }
 
@@ -57,7 +58,7 @@ struct Plan {
     changes: Vec<Change>,
     obsolete: Vec<(PathBuf, Vec<u8>)>,
     kept_modified: Vec<PathBuf>,
-    helper: String,
+    kept_legacy: bool,
 }
 
 /// Returns `<prefix>` when `running` is `<prefix>/Cellar/alter-bridge/<version>/bin/alter-bridge`.
@@ -220,7 +221,7 @@ fn preflight(
                 }
             }
         }
-        if let Some(bytes) = read_existing(&layout.mcp).map_err(Exit::Failure)? {
+        if let Some(bytes) = read_existing(&layout.config).map_err(Exit::Failure)? {
             let document: DocumentMut = std::str::from_utf8(&bytes)
                 .map_err(|_| Exit::Failure("invalid Codex config UTF-8".into()))?
                 .parse()
@@ -288,15 +289,14 @@ fn preflight(
     } else {
         println!("Source: https://github.com/{OWNER}/tree/{tag} (exact release tag)");
     }
-    println!("Provider: {}; broker: {broker}/mcp", provider.as_str());
+    println!("Provider: {}; broker: {broker}", provider.as_str());
     println!(
-        "Skills: {}\nHooks: {}\nMCP: {}",
+        "Skills: {}\nHooks: {}",
         layout.skill_root.join("skills").display(),
-        layout.hooks.display(),
-        layout.mcp.display()
+        layout.hooks.display()
     );
     println!(
-        "Managed changes: version-matched skills, SessionStart/UserPromptSubmit hooks, alter-bridge HTTP MCP entry and private setup record"
+        "Managed changes: version-matched skills, SessionStart/UserPromptSubmit hooks and private setup record; an old alter-bridge MCP entry is removed only when it matches the recorded ownership digest"
     );
     if plugin {
         return Err(Exit::Failure(format!(
@@ -367,12 +367,11 @@ fn load_assets(context: &Context) -> Result<BTreeMap<String, Vec<u8>>, Exit> {
     Ok(assets)
 }
 
-/// Computes merged hooks, MCP entry, skill files, and owned obsolete files without writing.
+/// Computes merged hooks, owned legacy MCP entry removal, skill files, and owned obsolete files without writing.
 fn plan(context: &Context, assets: BTreeMap<String, Vec<u8>>) -> Result<Plan, Exit> {
     let Context {
         provider,
         layout,
-        broker,
         bin,
         ..
     } = context;
@@ -385,21 +384,6 @@ fn plan(context: &Context, assets: BTreeMap<String, Vec<u8>>) -> Result<Plan, Ex
     let recorded = previous_record
         .and_then(|record| record.get("files"))
         .and_then(Value::as_object);
-    let previous_broker = previous_record
-        .and_then(|record| record.get("broker"))
-        .and_then(Value::as_str);
-    if let Some(old) = previous_broker {
-        let hash = entry_digest(provider, old, &helper_command(bin, old));
-        if previous_record
-            .and_then(|record| record.get("mcp_entry_sha256"))
-            .and_then(Value::as_str)
-            != Some(hash.as_str())
-        {
-            return Err(Exit::Failure(
-                "managed MCP ownership record is incomplete or changed".into(),
-            ));
-        }
-    }
     let command = |register: bool| {
         format!(
             "{} hook {}{}",
@@ -414,35 +398,12 @@ fn plan(context: &Context, assets: BTreeMap<String, Vec<u8>>) -> Result<Plan, Ex
     let old_hooks = read_existing(&layout.hooks).map_err(Exit::Failure)?;
     let hooks_next =
         merge_hooks(old_hooks.as_deref(), &template, &command).map_err(Exit::Failure)?;
-    let helper = helper_command(bin, broker);
-    let old_mcp = read_existing(&layout.mcp).map_err(Exit::Failure)?;
-    let unowned_entry = old_mcp
-        .as_deref()
-        .is_some_and(|bytes| has_mcp_entry(provider, bytes));
-    let previous_entry = previous_broker
-        .or_else(|| (context.offline_root.is_some() && unowned_entry).then_some(broker.as_str()))
-        .map(|old| (format!("{old}/mcp"), helper_command(bin, old)));
-    let mcp_next = merge_mcp(
-        provider,
-        old_mcp.as_deref(),
-        broker,
-        &helper,
-        previous_entry.as_ref(),
-    )
-    .map_err(Exit::Failure)?;
 
-    let mut changes = vec![
-        Change {
-            path: layout.hooks.clone(),
-            previous: old_hooks,
-            next: hooks_next,
-        },
-        Change {
-            path: layout.mcp.clone(),
-            previous: old_mcp,
-            next: mcp_next,
-        },
-    ];
+    let mut changes = vec![Change {
+        path: layout.hooks.clone(),
+        previous: old_hooks,
+        next: hooks_next,
+    }];
     for (source, next) in assets {
         if !source.starts_with("skills/") {
             continue;
@@ -474,6 +435,25 @@ fn plan(context: &Context, assets: BTreeMap<String, Vec<u8>>) -> Result<Plan, Ex
             next,
         });
     }
+    let mut kept_legacy = false;
+    if let Some(bytes) = read_existing(&layout.config).map_err(Exit::Failure)? {
+        let recorded = previous_record
+            .and_then(|record| record.get("mcp_entry_sha256"))
+            .and_then(Value::as_str);
+        match remove_owned_entry(provider, &bytes, recorded) {
+            Ok(Some(next)) => changes.push(Change {
+                path: layout.config.clone(),
+                previous: Some(bytes),
+                next,
+            }),
+            Ok(None) => {}
+            Err(error) => {
+                kept_legacy = true;
+                eprintln!("kept {}: {error}", layout.config.display());
+            }
+        }
+    }
+
     let mut obsolete = Vec::new();
     let mut kept_modified = Vec::new();
     let skills_dir = layout.skill_root.join("skills");
@@ -504,7 +484,7 @@ fn plan(context: &Context, assets: BTreeMap<String, Vec<u8>>) -> Result<Plan, Ex
         changes,
         obsolete,
         kept_modified,
-        helper,
+        kept_legacy,
     })
 }
 
@@ -515,7 +495,7 @@ fn apply(context: &Context, plan: Plan, home: &Path) -> Result<(), Exit> {
         changes,
         obsolete,
         kept_modified,
-        helper,
+        kept_legacy,
     } = plan;
     let provider = context.provider.as_str();
     let broker = context.broker.as_str();
@@ -545,7 +525,10 @@ fn apply(context: &Context, plan: Plan, home: &Path) -> Result<(), Exit> {
         }
     }
     let mut files = BTreeMap::new();
-    for change in &changes {
+    for change in changes
+        .iter()
+        .filter(|change| change.path != context.layout.config)
+    {
         files.insert(
             change.path.to_string_lossy().into_owned(),
             digest(&change.next),
@@ -561,7 +544,15 @@ fn apply(context: &Context, plan: Plan, home: &Path) -> Result<(), Exit> {
             version: VERSION.into(),
             tag: context.tag.clone(),
             broker: broker.into(),
-            mcp_entry_sha256: entry_digest(context.provider, broker, &helper),
+            mcp_entry_sha256: context
+                .preferences
+                .setup
+                .as_ref()
+                .and_then(|setup| setup.get(provider))
+                .and_then(|record| record.get("mcp_entry_sha256"))
+                .and_then(Value::as_str)
+                .filter(|_| kept_legacy)
+                .map(str::to_owned),
             files,
         })
         .unwrap(),
@@ -625,40 +616,6 @@ pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-/// Returns the MCP headers-helper command for one broker; its exact text feeds the ownership digest.
-fn helper_command(bin: &str, broker: &str) -> String {
-    format!(
-        "{} mcp headers --url {}",
-        shell_quote(bin),
-        shell_quote(broker)
-    )
-}
-
-/// Hashes only the bridge-owned MCP fields, independent of unrelated provider settings.
-fn entry_digest(provider: Provider, broker: &str, helper: &str) -> String {
-    let entry = if provider == Provider::Claude {
-        json!({"type":"http","url":format!("{broker}/mcp"),"headersHelper":helper})
-    } else {
-        json!({"url":format!("{broker}/mcp"),"http_headers_helper":helper})
-    };
-    digest(&serde_json::to_vec(&entry).expect("fixed MCP entry serializes"))
-}
-
-/// Merges the provider's named MCP entry, keeping unrelated configuration.
-fn merge_mcp(
-    provider: Provider,
-    existing: Option<&[u8]>,
-    broker: &str,
-    helper: &str,
-    previous: Option<&(String, String)>,
-) -> Result<Vec<u8>, String> {
-    if provider == Provider::Codex {
-        merge_codex_mcp(existing, broker, helper, previous)
-    } else {
-        merge_claude_mcp(existing, broker, helper, previous)
-    }
-}
-
 /// Reports whether a Claude settings value enables a legacy alter-bridge plugin.
 pub(crate) fn claude_plugin_enabled(settings: &Value) -> bool {
     settings
@@ -707,133 +664,100 @@ pub(crate) fn codex_hooks_disabled(document: &DocumentMut) -> bool {
         == Some(false)
 }
 
-/// Reports whether provider MCP config bytes declare an `alter-bridge` server entry.
-pub(crate) fn has_mcp_entry(provider: Provider, bytes: &[u8]) -> bool {
+/// Returns the legacy `alter-bridge` MCP entry in the JSON shape its ownership digest covered;
+/// `Value::Null` marks an entry whose shape the old setup never wrote.
+pub(crate) fn legacy_entry(provider: Provider, bytes: &[u8]) -> Option<Value> {
     if provider == Provider::Codex {
-        std::str::from_utf8(bytes)
-            .ok()
-            .and_then(|text| text.parse::<DocumentMut>().ok())
-            .is_some_and(|doc| {
-                doc.get("mcp_servers")
-                    .and_then(|servers| servers.get("alter-bridge"))
-                    .is_some()
-            })
+        let document: DocumentMut = std::str::from_utf8(bytes).ok()?.parse().ok()?;
+        let table = document.get("mcp_servers")?.get("alter-bridge")?;
+        let Some(table) = table.as_table_like() else {
+            return Some(Value::Null);
+        };
+
+        let mut entry = serde_json::Map::new();
+        for (key, item) in table.iter() {
+            let item = item.as_value();
+            if key == "enabled" && item.and_then(|value| value.as_bool()) == Some(true) {
+                continue;
+            }
+            match item.and_then(|value| value.as_str()) {
+                Some(text) => entry.insert(key.to_owned(), Value::String(text.to_owned())),
+                None => return Some(Value::Null),
+            };
+        }
+
+        Some(Value::Object(entry))
     } else {
         serde_json::from_slice::<Value>(bytes)
-            .ok()
-            .is_some_and(|root| {
-                root.get("mcpServers")
-                    .and_then(|servers| servers.get("alter-bridge"))
-                    .is_some()
-            })
+            .ok()?
+            .get("mcpServers")?
+            .get("alter-bridge")
+            .cloned()
     }
 }
 
-/// Confirms the installed provider entry still belongs to the saved broker before launching it.
-pub(crate) fn verify_managed_entry(provider: Provider, home: &Path) -> Result<(), String> {
-    let Some(layout) = provider.layout(home) else {
+/// Removes the legacy `alter-bridge` MCP entry only when it matches the recorded ownership digest,
+/// keeping every other byte-level setting; `Ok(None)` means no entry exists.
+fn remove_owned_entry(
+    provider: Provider,
+    existing: &[u8],
+    recorded: Option<&str>,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(entry) = legacy_entry(provider, existing) else {
+        return Ok(None);
+    };
+    let owned = serde_json::to_vec(&entry).map(|bytes| digest(&bytes)).ok();
+    if entry.is_null() || recorded.is_none() || owned.as_deref() != recorded {
+        return Err("legacy alter-bridge MCP entry is not owned by setup".into());
+    }
+
+    if provider == Provider::Codex {
+        let mut document: DocumentMut = std::str::from_utf8(existing)
+            .map_err(|_| "invalid Codex config UTF-8".to_string())?
+            .parse()
+            .map_err(|_| "invalid Codex config TOML".to_string())?;
+        document["mcp_servers"]
+            .as_table_like_mut()
+            .ok_or("Codex mcp_servers must be a table")?
+            .remove("alter-bridge");
+
+        Ok(Some(document.to_string().into_bytes()))
+    } else {
+        let mut root: Value = serde_json::from_slice(existing)
+            .map_err(|_| "invalid Claude user config JSON".to_string())?;
+        root["mcpServers"]
+            .as_object_mut()
+            .ok_or("Claude mcpServers must be an object")?
+            .remove("alter-bridge");
+
+        serde_json::to_vec_pretty(&root)
+            .map(Some)
+            .map_err(|_| "cannot serialize Claude user config".to_string())
+    }
+}
+
+/// Confirms native hooks and skills are recorded for the saved broker; OpenCode needs its opt-in record.
+pub(crate) fn verify_native_setup(provider: Provider, home: &Path) -> Result<(), String> {
+    if provider.layout(home).is_none() {
         return if crate::opencode::enabled(home) {
             Ok(())
         } else {
             Err("OpenCode integration is not recorded for the saved broker; run alter-bridge config opencode".into())
         };
-    };
+    }
     let preferences = config::preferences(home)?;
-    let broker = preferences.url.ok_or("no saved broker URL")?;
     let record = preferences
         .setup
         .as_ref()
         .and_then(|setup| setup.get(provider.as_str()))
         .ok_or("provider native setup is not installed; run alter-bridge config first")?;
-    if record.get("broker").and_then(Value::as_str) != Some(&broker) {
+    if record.get("broker").and_then(Value::as_str) != preferences.url.as_deref() {
         return Err(
-            "provider MCP endpoint needs refresh; rerun connect or config and reopen the provider"
-                .into(),
+            "provider native setup records another broker; rerun alter-bridge config".into(),
         );
     }
-    let bin = stable_bin().ok_or("stable alter-bridge binary path not found")?;
-    let bin = bin.to_str().ok_or("binary path is not UTF-8")?;
-    let helper = helper_command(bin, &broker);
-    if record.get("mcp_entry_sha256").and_then(Value::as_str)
-        != Some(entry_digest(provider, &broker, &helper).as_str())
-    {
-        return Err("provider MCP ownership record differs".into());
-    }
-    let original = read_existing(&layout.mcp)?.ok_or("provider MCP config is missing")?;
-    if !has_mcp_entry(provider, &original) {
-        return Err("owned alter-bridge MCP entry is missing; run config for previewed repair and reopen the provider".into());
-    }
-    let previous = (format!("{broker}/mcp"), helper.clone());
-    merge_mcp(provider, Some(&original), &broker, &helper, Some(&previous))?;
-    Ok(())
-}
 
-/// Refreshes one previously owned MCP URL after a broker change, without taking the config lock.
-pub(crate) fn refresh_managed_url(
-    provider: Provider,
-    home: &Path,
-    setup: &mut Value,
-    broker: &str,
-) -> Result<bool, String> {
-    let path = provider.layout(home).ok_or("unknown provider")?.mcp;
-    let record = setup
-        .get_mut(provider.as_str())
-        .and_then(Value::as_object_mut)
-        .ok_or("provider setup record is absent")?;
-    if !record
-        .get("files")
-        .and_then(Value::as_object)
-        .is_some_and(|files| files.contains_key(path.to_string_lossy().as_ref()))
-    {
-        return Err("provider config root differs from the recorded installation; rerun config for this root".into());
-    }
-    let previous = record
-        .get("broker")
-        .and_then(Value::as_str)
-        .ok_or("provider setup broker is absent")?
-        .to_owned();
-    let bin = stable_bin().ok_or("stable alter-bridge binary path not found")?;
-    let bin = bin.to_str().ok_or("binary path is not UTF-8")?;
-    let old_helper = helper_command(bin, &previous);
-    if record.get("mcp_entry_sha256").and_then(Value::as_str)
-        != Some(entry_digest(provider, &previous, &old_helper).as_str())
-    {
-        return Err("provider MCP ownership record differs".into());
-    }
-    let helper = helper_command(bin, broker);
-    let old_entry = (format!("{previous}/mcp"), old_helper);
-    let original = read_existing(&path)?;
-    if original.is_none() {
-        return Err("managed provider MCP file is missing; rerun config".into());
-    }
-    let next = merge_mcp(
-        provider,
-        original.as_deref(),
-        broker,
-        &helper,
-        Some(&old_entry),
-    )?;
-    if original.as_deref() != Some(&next) {
-        write_guarded(&Change {
-            path: path.clone(),
-            previous: original,
-            next: next.clone(),
-        })?;
-    }
-    record.insert("broker".into(), Value::String(broker.into()));
-    record.insert(
-        "mcp_entry_sha256".into(),
-        Value::String(entry_digest(provider, broker, &helper)),
-    );
-    record
-        .get_mut("files")
-        .and_then(Value::as_object_mut)
-        .ok_or("provider setup file record is absent")?
-        .insert(
-            path.to_string_lossy().into_owned(),
-            Value::String(digest(&next)),
-        );
-    Ok(true)
+    Ok(())
 }
 
 /// Downloads one bounded file from the CLI's exact GitHub tag without fallback.
@@ -1091,7 +1015,7 @@ fn old_plugin(provider: Provider, layout: &Layout) -> Result<bool, String> {
             .unwrap_or_else(|| json!({}));
         Ok(claude_plugin_enabled(&settings))
     } else {
-        let bytes = read_existing(&layout.mcp)?;
+        let bytes = read_existing(&layout.config)?;
         let doc: DocumentMut = bytes
             .as_deref()
             .map(|value| {
@@ -1213,108 +1137,6 @@ pub(crate) fn verify_hooks(provider: Provider, existing: &[u8]) -> bool {
     matches!((original, result), (Ok(before), Ok(after)) if before == after)
 }
 
-/// Merges the named Claude user MCP entry while retaining other servers and keys.
-fn merge_claude_mcp(
-    existing: Option<&[u8]>,
-    broker: &str,
-    helper: &str,
-    previous: Option<&(String, String)>,
-) -> Result<Vec<u8>, String> {
-    let mut root: Value = existing
-        .map(serde_json::from_slice)
-        .transpose()
-        .map_err(|_| "invalid Claude user config JSON".to_string())?
-        .unwrap_or_else(|| json!({}));
-    let servers = root
-        .as_object_mut()
-        .ok_or("Claude user config must be an object")?
-        .entry("mcpServers")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or("Claude mcpServers must be an object")?;
-    if let Some(current) = servers.get("alter-bridge") {
-        let Some((old_url, old_helper)) = previous else {
-            return Err("Claude alter-bridge MCP entry exists without setup ownership".into());
-        };
-        if current != &json!({"type":"http","url":old_url,"headersHelper":old_helper})
-            && current
-                != &json!({"type":"http","url":format!("{broker}/mcp"),"headersHelper":helper})
-        {
-            return Err("Claude alter-bridge MCP entry has unowned edits".into());
-        }
-    }
-    servers.insert(
-        "alter-bridge".into(),
-        json!({"type":"http","url":format!("{broker}/mcp"),"headersHelper":helper}),
-    );
-    serde_json::to_vec_pretty(&root).map_err(|_| "cannot serialize Claude user config".to_string())
-}
-
-/// Merges the named Codex HTTP MCP table without changing unrelated TOML tables.
-fn merge_codex_mcp(
-    existing: Option<&[u8]>,
-    broker: &str,
-    helper: &str,
-    previous: Option<&(String, String)>,
-) -> Result<Vec<u8>, String> {
-    let mut doc: DocumentMut = existing
-        .map(|bytes| {
-            std::str::from_utf8(bytes)
-                .map_err(|_| "invalid Codex config UTF-8".to_string())?
-                .parse()
-                .map_err(|_| "invalid Codex config TOML".to_string())
-        })
-        .transpose()?
-        .unwrap_or_default();
-    if !doc.as_table().contains_key("mcp_servers") {
-        if previous.is_some() {
-            return Err("managed Codex MCP table is missing; rerun config".into());
-        }
-        doc["mcp_servers"] = Item::Table(Table::new());
-    }
-    if !doc["mcp_servers"].is_table_like() {
-        return Err("Codex mcp_servers must be a table".into());
-    }
-    if let Some(current) = doc["mcp_servers"].get("alter-bridge") {
-        let Some((old_url, old_helper)) = previous else {
-            return Err("Codex alter-bridge MCP entry exists without setup ownership".into());
-        };
-        let current_url = current
-            .get("url")
-            .and_then(Item::as_value)
-            .and_then(|value| value.as_str());
-        let current_helper = current
-            .get("http_headers_helper")
-            .and_then(Item::as_value)
-            .and_then(|value| value.as_str());
-        let matches_previous = current_url == Some(old_url) && current_helper == Some(old_helper);
-        let next_url = format!("{broker}/mcp");
-        let matches_next = current_url == Some(next_url.as_str()) && current_helper == Some(helper);
-
-        if (!matches_previous && !matches_next)
-            || current.as_table_like().is_none_or(|table| {
-                table.iter().any(|(key, item)| match key {
-                    "url" | "http_headers_helper" => false,
-                    // Codex writes `enabled = true` when the server is toggled on in its UI.
-                    "enabled" => item.as_value().and_then(|value| value.as_bool()) != Some(true),
-                    _ => true,
-                })
-            })
-        {
-            return Err("Codex alter-bridge MCP entry has unowned edits".into());
-        }
-    }
-    let mut table = Table::new();
-    table["url"] = value(format!("{broker}/mcp"));
-    table["http_headers_helper"] = value(helper);
-    doc["mcp_servers"]["alter-bridge"] = if doc["mcp_servers"].is_inline_table() {
-        Item::Value(toml_edit::Value::InlineTable(table.into_inline_table()))
-    } else {
-        Item::Table(table)
-    };
-    Ok(doc.to_string().into_bytes())
-}
-
 /// Writes one guarded provider file with a private temporary, backup and atomic rename; returns the backup path.
 fn write_guarded(change: &Change) -> Result<Option<PathBuf>, String> {
     let parent = change
@@ -1376,4 +1198,61 @@ fn write_guarded(change: &Change) -> Result<Option<PathBuf>, String> {
         .and_then(|directory| directory.sync_all())
         .map_err(|_| "provider file replaced, but directory sync failed".to_string())?;
     Ok(backup_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Returns the ownership digest the previous setup recorded for an entry.
+    fn owned(entry: &Value) -> String {
+        digest(&serde_json::to_vec(entry).unwrap())
+    }
+
+    #[test]
+    fn owned_claude_entry_is_removed_and_unrelated_config_kept() {
+        let entry = json!({"type":"http","url":"https://b.example/mcp","headersHelper":"'/bin/abg' mcp headers --url 'https://b.example'"});
+        let config = json!({"theme":"dark","mcpServers":{"alter-bridge":entry,"other":{"type":"stdio","command":"x"}}});
+        let bytes = serde_json::to_vec(&config).unwrap();
+
+        let next = remove_owned_entry(Provider::Claude, &bytes, Some(&owned(&entry)))
+            .unwrap()
+            .expect("owned entry removed");
+        let next: Value = serde_json::from_slice(&next).unwrap();
+
+        assert_eq!(
+            next,
+            json!({"theme":"dark","mcpServers":{"other":{"type":"stdio","command":"x"}}})
+        );
+    }
+
+    #[test]
+    fn owned_codex_entry_is_removed_and_unrelated_toml_kept() {
+        let entry = json!({"url":"https://b.example/mcp","http_headers_helper":"helper"});
+        let text = "# keep me\nmodel = \"x\"\n\n[mcp_servers.other]\ncommand = \"y\"\n\n[mcp_servers.alter-bridge]\nurl = \"https://b.example/mcp\"\nhttp_headers_helper = \"helper\"\nenabled = true\n";
+
+        let next = remove_owned_entry(Provider::Codex, text.as_bytes(), Some(&owned(&entry)))
+            .unwrap()
+            .expect("owned entry removed");
+        let next = String::from_utf8(next).unwrap();
+
+        assert!(next.contains("# keep me"));
+        assert!(next.contains("model = \"x\""));
+        assert!(next.contains("[mcp_servers.other]"));
+        assert!(!next.contains("alter-bridge"));
+    }
+
+    #[test]
+    fn edited_or_unrecorded_entries_are_kept() {
+        let entry = json!({"type":"http","url":"https://b.example/mcp","headersHelper":"h"});
+        let edited = json!({"mcpServers":{"alter-bridge":{"type":"http","url":"https://b.example/mcp","headersHelper":"changed"}}});
+        let bytes = serde_json::to_vec(&edited).unwrap();
+
+        assert!(remove_owned_entry(Provider::Claude, &bytes, Some(&owned(&entry))).is_err());
+        assert!(remove_owned_entry(Provider::Claude, &bytes, None).is_err());
+        assert_eq!(
+            remove_owned_entry(Provider::Claude, b"{\"mcpServers\":{}}", None).unwrap(),
+            None
+        );
+    }
 }

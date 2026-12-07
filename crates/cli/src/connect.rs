@@ -2,11 +2,17 @@
 
 use std::path::Path;
 
+use std::time::{Duration, Instant};
+
 use alter_bridge_protocol::{
-    DeviceConnectRequest, DeviceDisconnectRequest, DeviceState, Identity, limits,
+    Command, DeviceDisconnectResponse, DeviceSessionResponse, DeviceState, DeviceStatusResponse,
+    Identity, LocalCommand, limits,
 };
 
-use crate::{Exit, api::Client, config, daemon, session::Provider, setup, trust};
+use crate::{Exit, config, ipc, session::Provider, setup, trust};
+
+/// How long `connect device` waits for the daemon's accepted device connection.
+const PRESENCE_WAIT: Duration = Duration::from_secs(10);
 
 const CONNECT_USAGE: &str = "usage: alter-bridge connect device [url] [--hexid <six lowercase hex>] [--id <device>]\nSaved credentials are reused before issuance. Missing URL/hexid requires the device skill.\n";
 const DISCONNECT_USAGE: &str = "usage: alter-bridge disconnect device --hexid <six lowercase hex> [--id <saved-device>]\n--id defaults to the saved device ID. The private disconnect key is read from the saved configuration.\n";
@@ -65,22 +71,20 @@ fn arguments(
     Ok((url, code, id))
 }
 
-/// Selects and validates a device registration, saves it, then requests the new daemon transport.
+/// Enrolls through the running daemon, or checks saved credentials, then waits briefly for presence.
 pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         print!("{CONNECT_USAGE}");
         return Ok(());
     }
     let (url, code, explicit_id) = arguments(args, false)?;
-    let mut transaction = config::Transaction::open(home).map_err(Exit::Failure)?;
-    if url.is_none() && transaction.file.url.is_none()
-        || code.is_none() && transaction.file.token.is_none()
-    {
+    let saved = config::preferences(home).map_err(Exit::Failure)?;
+    if url.is_none() && saved.url.is_none() || code.is_none() && saved.token.is_none() {
         let mut required = Vec::new();
-        if url.is_none() && transaction.file.url.is_none() {
+        if url.is_none() && saved.url.is_none() {
             required.push("server_url");
         }
-        if code.is_none() && transaction.file.token.is_none() {
+        if code.is_none() && saved.token.is_none() {
             required.push("current_hexid");
         }
         println!(
@@ -90,160 +94,122 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         return Ok(());
     }
     let url = url
-        .or(transaction.file.url.as_deref())
+        .or(saved.url.as_deref())
         .ok_or_else(|| Exit::Usage(CONNECT_USAGE.into()))?;
     let url = config::check_url(url).map_err(Exit::Failure)?;
-    let device_id = match explicit_id.or(transaction.file.device_id.as_deref()) {
+    let device_id = match explicit_id.or(saved.device_id.as_deref()) {
         Some(id) => id.to_string(),
         None => config::random_device_id().map_err(Exit::Failure)?,
     };
-    if transaction.file.token.is_some()
-        && transaction.file.device_id.as_deref() != Some(device_id.as_str())
+    if saved.token.is_some()
+        && (saved.device_id.as_deref() != Some(device_id.as_str())
+            || saved.url.as_deref() != Some(url.as_str()))
     {
         return Err(Exit::Failure(
-            "connect: disconnect the saved device before choosing a different ID".into(),
+            "connect: disconnect the saved device before choosing a different ID or URL".into(),
         ));
     }
 
-    let client = Client::new(&url);
-    let registration_state;
-    if let Some(code) = code.filter(|_| transaction.file.token.is_none()) {
-        let response = client
-            .issue(&DeviceConnectRequest {
+    if let Some(code) = code.filter(|_| saved.token.is_none()) {
+        let enrolled = ipc::call(
+            home,
+            LocalCommand::Enroll {
+                server_url: url.clone(),
                 code: code.into(),
                 device_id: device_id.clone(),
-            })
-            .map_err(|error| {
-                let outcome = if error.issuance_unknown() {
-                    "issuance outcome may be unknown; retrying requires a new issuance"
-                } else {
-                    "check the pairing code and device ID before retrying"
-                };
-                Exit::Failure(format!(
-                    "connect: {}; {outcome}; saved credentials and daemon were not changed",
-                    error.public_message()
-                ))
-            })?;
-        if response.device_id != device_id
-            || response.generation == 0
-            || !limits::is_device_token(&response.token)
-            || !limits::is_disconnect_key(&response.disconnect_key)
-        {
-            return Err(Exit::Failure("connect: invalid issuance response; outcome may be unknown; saved credentials and daemon were not changed".into()));
+            },
+        )
+        .map_err(|error| Exit::Remote("connect".into(), error))?;
+        if enrolled["saved"] != true {
+            return Err(Exit::Failure(
+                "connect: the daemon did not confirm a saved credential".into(),
+            ));
         }
-        transaction.file.token = Some(response.token);
-        transaction.file.disconnect_key = Some(response.disconnect_key);
-        registration_state = "issued (not activated)";
+        println!("configuration saved to {}", config::path(home).display());
+        println!("device {device_id}: issued (not activated)");
     } else {
-        let saved = transaction.file.connected().map_err(Exit::Failure)?;
-        let status = client.status(&saved.token).map_err(|error| {
-            Exit::Failure(format!(
-                "connect: {}; saved credentials and daemon were not changed",
-                error.public_message()
-            ))
-        })?;
+        let status = device_status(home, "connect")?;
         if status.device_id != device_id
             || status.generation == 0
             || status.state == DeviceState::Revoked
             || (status.state == DeviceState::Issued && status.connected)
         {
-            return Err(Exit::Failure("connect: inconsistent device status; saved credentials and daemon were not changed".into()));
+            return Err(Exit::Failure(
+                "connect: inconsistent device status; saved credentials were not changed".into(),
+            ));
         }
-        registration_state = match status.state {
+        let state = match status.state {
             DeviceState::Issued => "issued (not activated)",
-            DeviceState::Active => "active",
-            DeviceState::Revoked => unreachable!("revoked status rejected above"),
+            _ => "active",
         };
+        println!("device {device_id}: {state}");
     }
 
-    transaction.file.url = Some(url.clone());
-    transaction.file.device_id = Some(device_id.clone());
-    transaction.save().map_err(|error| {
-        let state = if error.written {
-            "configuration was replaced; durability is unconfirmed"
-        } else {
-            "configuration was not replaced"
-        };
-        Exit::Failure(format!(
-            "connect: {}; {state}; daemon was not changed",
-            error.message
-        ))
-    })?;
-    println!("configuration saved to {}", config::path(home).display());
-    println!("device {device_id}: {registration_state}");
-    if let Some(mut setup_record) = transaction.file.setup.clone() {
-        let mut refreshed = Vec::new();
-        let mut pending = Vec::new();
-        for provider in Provider::MANAGED {
-            let name = provider.as_str();
-            let Some(record) = setup_record.get(name) else {
-                continue;
-            };
-            if record.get("broker").and_then(serde_json::Value::as_str) == Some(url.as_str()) {
-                continue;
-            }
-            let mut candidate = setup_record.clone();
-            match setup::refresh_managed_url(provider, home, &mut candidate, &url) {
-                Ok(_) => {
-                    setup_record = candidate;
-                    refreshed.push(name);
-                }
-                Err(error) => pending.push(format!("{name}: {error}")),
-            }
-        }
-        if !refreshed.is_empty() {
-            transaction.file.setup = Some(setup_record);
-            if let Err(error) = transaction.save() {
-                pending.push(format!("private refresh record: {}", error.message));
-            }
-        }
-        if !refreshed.is_empty() {
-            eprintln!(
-                "alter-bridge: connect: refreshed managed MCP URLs for {}; reopen those providers",
-                refreshed.join(", ")
-            );
-        }
-        if !pending.is_empty() {
-            eprintln!(
-                "alter-bridge: connect: credentials were saved but provider refresh is pending: {}; rerun config for affected providers and reopen them",
-                pending.join("; ")
-            );
+    let mut transaction = config::Transaction::open(home).map_err(Exit::Failure)?;
+    let mut moved = false;
+    for provider in Provider::MANAGED {
+        let record = transaction
+            .file
+            .setup
+            .as_mut()
+            .and_then(|setup| setup.get_mut(provider.as_str()))
+            .and_then(serde_json::Value::as_object_mut);
+        if let Some(record) = record.filter(|record| {
+            record.get("broker").and_then(serde_json::Value::as_str) != Some(url.as_str())
+        }) {
+            record.insert("broker".into(), url.clone().into());
+            moved = true;
         }
     }
-    if let Err(error) = daemon::restart(home) {
-        let detail = match error {
-            Exit::Failure(message) | Exit::Usage(message) => message,
-        };
-        eprintln!(
-            "alter-bridge: connect: configuration saved, but daemon connection is pending: {detail}; inspect alter-bridge daemon status and ~/Library/Logs/alter-bridge.log"
-        );
-        println!(
-            "{}",
-            serde_json::json!({"outcome":"pending", "device_connected":false, "next":"inspect daemon status and enable the LaunchAgent if disabled, then retry"})
-        );
-        return Ok(());
+    if moved {
+        transaction.save().map_err(|error| {
+            Exit::Failure(format!(
+                "connect: credentials were saved, but the native setup record was not updated: {}",
+                error.message
+            ))
+        })?;
     }
-    let connected = client
-        .status(transaction.file.token.as_deref().expect("saved credential"))
-        .map(|status| status.connected)
-        .unwrap_or(false);
+
+    let deadline = Instant::now() + PRESENCE_WAIT;
+    let connected = loop {
+        let connected = device_status(home, "connect").is_ok_and(|status| status.connected);
+        if connected || Instant::now() >= deadline {
+            break connected;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
     println!(
         "{}",
-        serde_json::json!({"outcome":if connected { "connected" } else { "pending" }, "device_connected":connected, "next":if connected { "invoke abg-connect-context to opt in" } else { "wait for accepted WebSocket presence, then resume" }})
+        serde_json::json!({"outcome":if connected { "connected" } else { "pending" }, "device_connected":connected, "next":if connected { "invoke abg-connect-context to opt in" } else { "inspect alter-bridge daemon status and ~/Library/Logs/alter-bridge.log, then resume" }})
     );
 
     Ok(())
 }
 
+/// Reads this device's broker status through the daemon.
+fn device_status(home: &Path, context: &str) -> Result<DeviceStatusResponse, Exit> {
+    ipc::broker_as(home, Command::Status {}, context)
+}
+
+/// Reads this device's participating owned bindings through the daemon.
+fn owned_sessions(home: &Path) -> Result<Vec<alter_bridge_protocol::Author>, Exit> {
+    #[derive(serde::Deserialize)]
+    struct Sessions {
+        sessions: Vec<alter_bridge_protocol::Author>,
+    }
+
+    ipc::broker_as::<Sessions>(home, Command::Sessions {}, "sessions").map(|owned| owned.sessions)
+}
+
 /// Performs explicit operator/native context control; arguments do not attest model identity.
 pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), Exit> {
-    let usage = "usage: abg connect context --provider codex|claude|opencode --id <trusted-native-id> --name <friendly-name> [--tools-available] [--status]\nabg disconnect context --id <trusted-native-id>\nUse the native connection skill for the current chat; explicit --id is operator input, not identity attestation.\n";
+    let usage = "usage: abg connect context --provider codex|claude|opencode --id <trusted-native-id> --name <friendly-name> [--status]\nabg disconnect context --id <trusted-native-id>\nUse the native connection skill for the current chat; explicit --id is operator input, not identity attestation.\n";
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         print!("{usage}");
         return Ok(());
     }
     let (mut id, mut name, mut provider) = (None, None, None);
-    let (mut tools, mut status_only) = (false, false);
+    let mut status_only = false;
     let mut values = args.iter();
     while let Some(value) = values.next() {
         match value.as_str() {
@@ -252,7 +218,6 @@ pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), E
             "--provider" if provider.is_none() && !leave => {
                 provider = values.next().map(String::as_str)
             }
-            "--tools-available" if !tools && !leave => tools = true,
             "--status" if !status_only && !leave => status_only = true,
             _ => return Err(Exit::Usage(usage.into())),
         }
@@ -265,20 +230,14 @@ pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), E
         return Ok(());
     };
     let preferences = config::preferences(home).map_err(Exit::Failure)?;
-    let saved = match preferences.connected() {
-        Ok(saved) => saved,
-        Err(_) => {
-            println!(
-                "{}",
-                serde_json::json!({"outcome":"device_required", "next":"invoke abg-connect-device"})
-            );
-            return Ok(());
-        }
-    };
-    let client = Client::new(&saved.url);
-    let status = client
-        .status(&saved.token)
-        .map_err(|error| Exit::Failure(error.public_message()))?;
+    if preferences.token.is_none() {
+        println!(
+            "{}",
+            serde_json::json!({"outcome":"device_required", "next":"invoke abg-connect-device"})
+        );
+        return Ok(());
+    }
+    let status = device_status(home, "context")?;
     if status.state != DeviceState::Active || (!leave && !status.connected) {
         println!(
             "{}",
@@ -288,9 +247,7 @@ pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), E
     }
     let actor = Identity { id: id.into() };
     if leave {
-        let outcome = client
-            .leave_session(&saved.token, &actor)
-            .map_err(|error| Exit::Failure(error.public_message()))?;
+        let outcome = ipc::broker(home, Command::Leave { actor }, "leave")?;
         println!("{outcome}");
         if let Err(error) = trust::clear_actor(home, id) {
             eprintln!("alter-bridge: {error}");
@@ -310,16 +267,12 @@ pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), E
             native.as_str()
         )));
     }
-    let configured = setup::verify_managed_entry(native, home);
-    let joined = client
-        .sessions(&saved.token)
-        .map_err(|error| Exit::Failure(error.public_message()))?
-        .iter()
-        .any(|binding| binding.id == id);
-    if status_only || configured.is_err() || !tools {
+    let configured = setup::verify_native_setup(native, home);
+    let joined = owned_sessions(home)?.iter().any(|binding| binding.id == id);
+    if status_only || configured.is_err() {
         println!(
             "{}",
-            serde_json::json!({"outcome":if status_only { "status" } else { "pending" }, "device_connected":true, "native_configuration_installed":configured.is_ok(), "context_registered":joined, "mcp_tools_available":if tools { Some(true) } else { None }, "diagnostic":configured.err(), "next":"use config only if required; reopen the provider after setup, then confirm actual MCP tools before joining"})
+            serde_json::json!({"outcome":if status_only { "status" } else { "pending" }, "device_connected":true, "native_configuration_installed":configured.is_ok(), "context_registered":joined, "diagnostic":configured.err(), "next":"use config only if required; reopen the provider after setup so its hooks load, then join"})
         );
         return Ok(());
     }
@@ -330,23 +283,22 @@ pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), E
         );
         return Ok(());
     };
-    let response = client
-        .register_session(
-            &saved.token,
-            &alter_bridge_protocol::DeviceSessionRequest {
-                id: id.into(),
-                name: name.into(),
-            },
-        )
-        .map_err(|error| Exit::Failure(error.public_message()))?;
-    if response.actor != actor || response.device_id != saved.device_id {
+    let response: DeviceSessionResponse = ipc::broker_as(
+        home,
+        Command::Join {
+            actor: actor.clone(),
+            name: name.into(),
+        },
+        "join",
+    )?;
+    if response.actor != actor || response.device_id != status.device_id {
         return Err(Exit::Failure(
             "broker returned a different context identity".into(),
         ));
     }
     println!(
         "{}",
-        serde_json::json!({"outcome":"joined", "actor":actor, "device_connected":true, "native_configuration_installed":true, "context_registered":true, "mcp_tools_available":true})
+        serde_json::json!({"outcome":"joined", "actor":actor, "device_connected":true, "native_configuration_installed":true, "context_registered":true})
     );
 
     Ok(())
@@ -354,12 +306,12 @@ pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), E
 
 /// Moves one owned binding to a new native ID by leaving the old one and then joining the new one.
 pub(crate) fn reconnect(args: &[String], home: &Path) -> Result<(), Exit> {
-    let usage = "usage: abg reconnect context --provider codex|claude|opencode --previous-id <old-native-id> --id <new-trusted-native-id> [--name <friendly-name>] [--tools-available]\nMessages, rooms and cursors stay with the old ID; nothing is migrated.\n";
+    let usage = "usage: abg reconnect context --provider codex|claude|opencode --previous-id <old-native-id> --id <new-trusted-native-id> [--name <friendly-name>]\nMessages, rooms and cursors stay with the old ID; nothing is migrated.\n";
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         print!("{usage}");
         return Ok(());
     }
-    let (mut previous, mut id, mut name, mut provider, mut tools) = (None, None, None, None, false);
+    let (mut previous, mut id, mut name, mut provider) = (None, None, None, None);
     let mut values = args.iter();
     while let Some(value) = values.next() {
         match value.as_str() {
@@ -367,7 +319,6 @@ pub(crate) fn reconnect(args: &[String], home: &Path) -> Result<(), Exit> {
             "--id" if id.is_none() => id = values.next().map(String::as_str),
             "--name" if name.is_none() => name = values.next().map(String::as_str),
             "--provider" if provider.is_none() => provider = values.next().map(String::as_str),
-            "--tools-available" if !tools => tools = true,
             _ => return Err(Exit::Usage(usage.into())),
         }
     }
@@ -389,17 +340,14 @@ pub(crate) fn reconnect(args: &[String], home: &Path) -> Result<(), Exit> {
         ));
     }
     let preferences = config::preferences(home).map_err(Exit::Failure)?;
-    let Ok(saved) = preferences.connected() else {
+    if preferences.token.is_none() {
         println!(
             "{}",
             serde_json::json!({"outcome":"device_required", "next":"invoke abg-connect-device"})
         );
         return Ok(());
-    };
-    let client = Client::new(&saved.url);
-    let status = client
-        .status(&saved.token)
-        .map_err(|error| Exit::Failure(error.public_message()))?;
+    }
+    let status = device_status(home, "reconnect")?;
     if status.state != DeviceState::Active || !status.connected {
         println!(
             "{}",
@@ -407,77 +355,31 @@ pub(crate) fn reconnect(args: &[String], home: &Path) -> Result<(), Exit> {
         );
         return Ok(());
     }
-    if !tools || setup::verify_managed_entry(native, home).is_err() {
+    if let Err(diagnostic) = setup::verify_native_setup(native, home) {
         println!(
             "{}",
-            serde_json::json!({"outcome":"pending", "mcp_tools_available":tools, "next":"confirm native configuration and visible MCP tools, then pass --tools-available"})
+            serde_json::json!({"outcome":"pending", "diagnostic":diagnostic, "next":"run alter-bridge config for this provider, reopen it, then reconnect"})
         );
         return Ok(());
     }
-    let sessions = client
-        .sessions(&saved.token)
-        .map_err(|error| Exit::Failure(error.public_message()))?;
-    let Some(old) = sessions.iter().find(|binding| binding.id == previous) else {
-        return Err(Exit::Failure(
-            "reconnect: --previous-id is not an owned binding of this device; nothing changed"
-                .into(),
-        ));
-    };
-    let name = name
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or(&old.name)
-        .to_string();
 
-    let left = client
-        .leave_session(
-            &saved.token,
-            &Identity {
-                id: previous.into(),
-            },
-        )
-        .map_err(|error| {
-            Exit::Failure(format!(
-                "reconnect: leave failed: {}; old binding kept, new not joined",
-                error.public_message()
-            ))
-        })?;
-
-    let retry = format!(
-        "abg connect context --provider {} --id {id} --name {name} --tools-available",
-        native.as_str()
-    );
-    let note = "messages, rooms and cursors stay with the old ID; nothing was migrated";
-    match client.register_session(
-        &saved.token,
-        &alter_bridge_protocol::DeviceSessionRequest {
-            id: id.into(),
-            name: name.clone(),
+    let result = ipc::broker(
+        home,
+        Command::Reconnect {
+            actor: Identity { id: id.into() },
+            previous_id: previous.into(),
+            name: name
+                .filter(|name| !name.trim().is_empty())
+                .map(str::to_string),
         },
-    ) {
-        Ok(response) if response.actor.id == id && response.device_id == saved.device_id => {
-            println!(
-                "{}",
-                serde_json::json!({"outcome":"reconnected", "name":name, "previous_id":previous, "id":id, "leave":left, "join":"joined", "note":note})
-            );
-            Ok(())
-        }
-        result => {
-            let detail = match result {
-                Err(error) => error.public_message(),
-                Ok(_) => "broker returned a different context identity".into(),
-            };
-            println!(
-                "{}",
-                serde_json::json!({"outcome":"old_left_new_not_joined", "name":name, "previous_id":previous, "id":id, "leave":left, "join":detail, "retry":retry, "note":note})
-            );
-            Err(Exit::Failure(format!(
-                "reconnect: old left, new not joined: {detail}; retry with: {retry}"
-            )))
-        }
-    }
+        "reconnect",
+    )?;
+    println!("{result}");
+
+    Ok(())
 }
 
-/// Sends generation-specific revocation before clearing credentials and stopping the local daemon.
+/// Revokes through the daemon before clearing credentials; the daemon keeps running for re-enrollment.
 pub(crate) fn disconnect(args: &[String], home: &Path) -> Result<(), Exit> {
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         print!("{DISCONNECT_USAGE}");
@@ -493,14 +395,21 @@ pub(crate) fn disconnect(args: &[String], home: &Path) -> Result<(), Exit> {
         ));
     }
 
-    let response = Client::new(&saved.url).disconnect(&DeviceDisconnectRequest {
-        code: code.expect("disconnect requires code").into(),
-        device_id: saved.device_id.clone(),
-        disconnect_key: saved.disconnect_key,
-    }).map_err(|error| Exit::Failure(format!(
-        "disconnect: {}; no acknowledgement received, so credentials were retained and daemon was not changed; revocation may already have completed; retry the same disconnect",
-        error.public_message()
-    )))?;
+    let response: DeviceDisconnectResponse = ipc::broker_as(
+        home,
+        Command::Revoke {
+            code: code.expect("disconnect requires code").into(),
+            device_id: saved.device_id.clone(),
+            disconnect_key: saved.disconnect_key,
+        },
+        "disconnect",
+    )
+    .map_err(|error| {
+        Exit::Failure(format!(
+            "{}; no acknowledgement received, so credentials were retained; revocation may already have completed; retry the same disconnect",
+            error.text()
+        ))
+    })?;
     if response.revoked_generation == 0 {
         return Err(Exit::Failure("disconnect: invalid acknowledgement; credentials were retained and daemon was not changed; retry the same disconnect".into()));
     }
@@ -519,14 +428,12 @@ pub(crate) fn disconnect(args: &[String], home: &Path) -> Result<(), Exit> {
         ))
     })?;
     println!(
-        "device {} disconnected; saved URL, ID and setup preferences retained",
+        "device {} disconnected; saved URL, ID and setup preferences retained; the daemon stays running to accept a new enrollment",
         saved.device_id
     );
     if let Err(error) = trust::clear_all(home) {
         eprintln!("alter-bridge: {error}");
     }
-    daemon::run(&["stop".into()], home).map_err(|error| {
-        let detail = match error { Exit::Failure(message) | Exit::Usage(message) => message };
-        Exit::Failure(format!("disconnect: server acknowledged and local credentials cleared, but daemon stop failed: {detail}"))
-    })
+
+    Ok(())
 }

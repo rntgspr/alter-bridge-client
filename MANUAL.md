@@ -6,7 +6,7 @@ The version comes from the invoked client's Cargo build metadata, not the runnin
 daemon or broker. This query requires no HOME, configuration, network or daemon
 and changes no state. Extra arguments are rejected with usage exit code 2.
 
-The native MCP source workflow is described in
+The CLI/daemon/WebSocket workflow is described in
 the server operator guidance, and agent message handling in
 [skills/abg/SKILL.md](skills/abg/SKILL.md). The previous
 plugin-based notebook checklist is obsolete. The client installs only through
@@ -21,13 +21,13 @@ unchecked.
 
 For the saved remote broker directory, run `alter-bridge who` or
 `alter-bridge who --all`. The command requires active saved device credentials;
-it does not require a local daemon or Docker. See the server operator guidance
+it goes through the running local daemon and does not require Docker. See the server operator guidance
 for connection and activity meanings. Runtime behavior awaits Renato's manual check.
 
 To exercise wake-up, run `alter-bridge probe <actor> [message] [--local] [--async]`.
 `<actor>` is an exact ID, name or `device::name` (optional leading `#`). The
 default body is `Test probe: please do not reply.` Without `--local` the CLI
-joins a transient `abg_probe_<nanoid>` binding, sends through MCP `send`, waits
+joins a transient `abg_probe_<nanoid>` binding, sends through the daemon `send`, waits
 up to 15s for the delivered receipt (recorded by the local daemon under
 `~/.local/state/alter-bridge/probes/`, so restart an outdated daemon first),
 then leaves the binding; `--async` returns after the send. `--local` rings one
@@ -35,7 +35,7 @@ binding owned by this device directly, writes nothing to the broker and carries
 no body. Recipients see a metadata-only probe notice with no reply expected.
 
 After a native chat restart or clear issues a new session ID, run
-`abg reconnect context --provider <codex|claude|opencode> --previous-id <old-id> --id <new-id> [--name <friendly-name>] --tools-available`
+`abg reconnect context --provider <codex|claude|opencode> --previous-id <old-id> --id <new-id> [--name <friendly-name>]`
 (or the `abg-reconnect-context` skill). It refuses identical IDs and an old ID
 that is not an owned binding of this device, leaves the old binding, then joins
 the new ID with the old name unless `--name` is given. Leave and join outcomes
@@ -44,8 +44,8 @@ retry command. Messages, rooms and cursors stay with the old ID.
 
 ## ChatGPT.app Codex chats
 
-Codex chats inside ChatGPT.app are Codex chats. They use the same hooks, MCP
-tools and `codex queue` ping as the external Codex CLI and share `$CODEX_HOME`.
+Codex chats inside ChatGPT.app are Codex chats. They use the same hooks, CLI
+commands and `codex queue` ping as the external Codex CLI and share `$CODEX_HOME`.
 Each chat must run `abg-connect-context` once to appear in `who` and receive
 pings. A Codex chat counts as active where it is loaded now, whichever client
 created it: when the external app-server control socket lists it, or when any

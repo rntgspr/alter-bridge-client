@@ -158,9 +158,4 @@ impl Service {
             .cloned()
             .ok_or_else(|| format!("OpenCode {method} {route} returned no data"))
     }
-
-    /// Sends one authenticated request whose success is its 2xx status alone; the body is not interpreted.
-    pub(super) fn submit(&self, method: &str, route: &str, body: Value) -> Result<(), String> {
-        self.send(method, route, Some(body)).map(|_| ())
-    }
 }

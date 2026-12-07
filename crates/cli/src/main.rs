@@ -1,47 +1,59 @@
-//! Local device lifecycle, native MCP setup and metadata-only notifications.
+//! Local device lifecycle, daemon-routed messaging, native setup and metadata-only notifications.
 
 mod address;
-mod api;
 mod config;
 mod connect;
 mod daemon;
+#[cfg(test)]
+mod daemon_tests;
 mod doctor;
 mod hold;
 mod hook;
+mod ipc;
 mod launchd;
-mod mcp;
+mod message;
 mod notify;
 mod opencode;
 mod probe;
 mod session;
 mod setup;
+mod transport;
 mod trust;
 mod who;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use alter_bridge_protocol::{ErrorCode, ErrorDetail};
+
 const USAGE: &str = "usage: alter-bridge <command> [args]
   alter-bridge --version  print the client package version
 commands:
   daemon  manage device WebSocket (run | status | stop | restart | install | uninstall)
+  send <to> [body|-] --actor <self> [--foreign] [--message-id <id>] [--type message|question|result|ack] [--thread <id>] [--in-reply-to <id>]
+        body from the argument, or from stdin when absent or '-'; prints {message_id} first, then the result
+  inbox --actor <self> [--foreign] [--limit <n>]  fetch, print, then consume (--foreign never consumes)
+  peek --actor <self> [--limit <n>]  fetch and print without consuming
   connect device [url] [--hexid <six lowercase hex>] [--id <device>]
-  connect context --provider codex|claude|opencode --id <native-id> --name <friendly-name> [--tools-available] [--status]
+  connect context --provider codex|claude|opencode --id <native-id> --name <friendly-name> [--status]
   disconnect device --hexid <six lowercase hex> [--id <saved-device>]
   disconnect context --id <native-id>
-  reconnect context --provider codex|claude|opencode --previous-id <old-id> --id <new-native-id> [--name <friendly-name>] [--tools-available]
-  config codex|claude [--assets /absolute/package-root]  preview and install native MCP, hooks, and skill
+  reconnect context --provider codex|claude|opencode --previous-id <old-id> --id <new-native-id> [--name <friendly-name>]
+  config codex|claude [--assets /absolute/package-root]  preview and install native hooks and skills
   config opencode  preview and record daemon-managed OpenCode integration
+  config show  print saved local preferences without secrets (offline)
   doctor  inspect local setup and nonactivating broker state (0 observed healthy, 1 attention, 2 invocation)
   who [--all]  list participating broker sessions (connected devices by default)
   hook codex|claude [--register-only]  native lifecycle hook
-  mcp headers --url <broker>|codex|claude [args...]  helper or provider launcher
   hold <actor>  hold an owned context (no wake-ups until release)
   release <actor>  release a held owned context
   probe <actor> [message] [--local] [--async]  send a no-reply wake-up test (--local rings this device only, no broker write)
   trust grant|revoke|list --id <self> [--peer <id>] [--name <name>]  local peer trust (24h)
 
-Messaging uses native MCP tools. This build does not support v1.
+Every broker operation goes through the local daemon socket; the CLI never starts the daemon.
+<self> is an exact ID, name or device::name of a chat owned by this device; it is a caller
+assertion. --foreign marks a chat other than the calling one: its reads never consume.
+exit: 0 ok, 1 refused or failed, 2 usage, 3 daemon_unavailable, 4 unknown_outcome
 ";
 
 /// How a command ends when it does not succeed.
@@ -50,6 +62,29 @@ pub enum Exit {
     Usage(String),
     /// Refusal or failure: the text is printed after `alter-bridge: ` and the process exits 1.
     Failure(String),
+    /// Daemon or broker error under a context: exit 3 for `daemon_unavailable`, 4 for
+    /// `unknown_outcome`, 1 otherwise.
+    Remote(String, ErrorDetail),
+}
+
+impl Exit {
+    /// Returns the printable text of any exit, without the program prefix.
+    pub fn text(self) -> String {
+        match self {
+            Exit::Usage(text) | Exit::Failure(text) => text,
+            Exit::Remote(context, error) => format!("{context}: {}", describe(&error)),
+        }
+    }
+}
+
+/// Renders a protocol error as `<code>: <message>` with control characters removed.
+pub(crate) fn describe(error: &ErrorDetail) -> String {
+    let code = serde_json::to_value(error.code)
+        .ok()
+        .and_then(|code| code.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "internal".into());
+
+    format!("{code}: {}", who::safe(&error.message))
 }
 
 /// Returns the user's home, the root of the configuration, state, and provider stores.
@@ -95,11 +130,16 @@ fn dispatch(args: &[String]) -> Result<(), Exit> {
             Some((mode, args)) if mode == "context" => connect::reconnect(args, &home),
             _ => Err(Exit::Usage(USAGE.into())),
         },
+        "config" if rest.first().is_some_and(|mode| mode == "show") => {
+            config::show(&rest[1..], &home)
+        }
         "config" => setup::run(rest, &home),
+        "send" => message::send(rest, &home),
+        "inbox" => message::read(rest, &home, true),
+        "peek" => message::read(rest, &home, false),
         "doctor" => doctor::run(rest, &home),
         "who" => who::run(rest, &home),
         "hook" => hook::run(rest, &home),
-        "mcp" => mcp::run(rest, &home),
         "hold" | "release" => hold::run(command, rest, &home),
         "probe" => probe::run(rest, &home),
         "trust" => trust::run(rest, &home),
@@ -126,6 +166,14 @@ fn main() -> ExitCode {
         Err(Exit::Failure(message)) => {
             eprintln!("alter-bridge: {message}");
             ExitCode::FAILURE
+        }
+        Err(Exit::Remote(context, error)) => {
+            eprintln!("alter-bridge: {context}: {}", describe(&error));
+            match error.code {
+                ErrorCode::DaemonUnavailable => ExitCode::from(3),
+                ErrorCode::UnknownOutcome => ExitCode::from(4),
+                _ => ExitCode::FAILURE,
+            }
         }
     }
 }

@@ -1,19 +1,21 @@
-//! Read-only operator findings; no native client, helper, or MCP session is started.
+//! Read-only operator findings; no native client or broker session is started.
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use alter_bridge_protocol::DeviceState;
+use alter_bridge_protocol::{
+    Command, DeviceState, DeviceStatusResponse, ErrorCode, ErrorDetail, LocalCommand,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use toml_edit::DocumentMut;
 
 use crate::session::{Layout, Provider};
-use crate::{api, config, daemon, launchd, setup, Exit};
+use crate::{Exit, config, daemon, ipc, launchd, setup};
 
 const MAX_PROVIDER_BYTES: u64 = 1024 * 1024;
 const PROBE_BUDGET: Duration = Duration::from_secs(4);
@@ -197,7 +199,7 @@ fn inspect_provider(
     let Layout {
         skill_root,
         hooks,
-        mcp,
+        config: user_config,
         ..
     } = native.layout(home).expect("managed provider has a layout");
     let repair = if native == Provider::Codex {
@@ -205,12 +207,6 @@ fn inspect_provider(
     } else {
         "alter-bridge config claude; reopen Claude"
     };
-    finding(
-        "unchecked",
-        &format!("{provider} MCP tools available in current chat"),
-        "configuration and registration do not prove model tool availability",
-        "inspect actual native tool exposure; reopen provider after setup and resume the context skill",
-    );
     let manifest: Value =
         serde_json::from_str(include_str!("../../../native-assets/manifest.json"))
             .expect("bundled native manifest is valid JSON");
@@ -223,21 +219,21 @@ fn inspect_provider(
         .collect();
     let skill_states: Vec<_> = skill_paths.iter().map(|path| read_file(path)).collect();
     let hooks_state = read_file(&hooks);
-    let mcp_state = read_file(&mcp);
+    let config_state = read_file(&user_config);
     let hook_bytes = hooks_state.as_ref().ok().and_then(Option::as_deref);
     let hook_value = hook_bytes
         .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
         .filter(Value::is_object);
-    let mcp_bytes = mcp_state.as_ref().ok().and_then(Option::as_deref);
+    let config_bytes = config_state.as_ref().ok().and_then(Option::as_deref);
     let codex_document = if native == Provider::Codex {
-        mcp_bytes
+        config_bytes
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .and_then(|text| text.parse::<DocumentMut>().ok())
     } else {
         None
     };
-    let claude_mcp = if native == Provider::Claude {
-        mcp_bytes
+    let claude_config = if native == Provider::Claude {
+        config_bytes
             .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
             .filter(Value::is_object)
     } else {
@@ -264,16 +260,19 @@ fn inspect_provider(
         .flatten()
         .filter_map(|handler| handler.get("command").and_then(Value::as_str))
         .any(|command| command.contains("alter-bridge"));
-    let bridge_mcp = mcp_bytes.is_some_and(|bytes| setup::has_mcp_entry(native, bytes));
+    let legacy_entry =
+        config_bytes.is_some_and(|bytes| setup::legacy_entry(native, bytes).is_some());
     if setup_record.is_none()
         && skill_states.iter().all(|state| matches!(state, Ok(None)))
         && !legacy_plugin
         && !bridge_hook
-        && !bridge_mcp
+        && !legacy_entry
         && (matches!(&hooks_state, Ok(None)) || hook_value.is_some())
-        && (matches!(&mcp_state, Ok(None)) || codex_document.is_some() || claude_mcp.is_some())
+        && (matches!(&config_state, Ok(None))
+            || codex_document.is_some()
+            || claude_config.is_some())
         && hooks_state.is_ok()
-        && mcp_state.is_ok()
+        && config_state.is_ok()
     {
         finding(
             "unchecked",
@@ -379,21 +378,15 @@ fn inspect_provider(
         *attention = true;
         finding("attention", &label, "no native setup record", repair);
     }
-    let label = format!("{provider} MCP");
-    if broker.is_some() && setup::verify_managed_entry(native, home).is_ok() {
-        finding(
-            "ok",
-            &label,
-            "owned entry and helper command match recorded broker",
-            "none",
-        );
-    } else {
+    if legacy_entry {
         *attention = true;
         finding(
             "attention",
-            &label,
-            "entry/helper missing, conflicting, or unverified",
-            repair,
+            &format!("{provider} legacy MCP entry"),
+            "present; the broker no longer serves MCP",
+            &format!(
+                "{repair} (removes it when owned; otherwise delete the alter-bridge entry by hand)"
+            ),
         );
     }
     let label = format!("{provider} hooks");
@@ -590,38 +583,21 @@ fn inspect_config(home: &Path, attention: &mut bool) -> Option<config::ConfigFil
     preferences
 }
 
-/// Reports the OpenCode integration and its runtime MCP state, or that it is optional.
+/// Reports the OpenCode integration record, or that it is optional.
 fn inspect_opencode(home: &Path, setup_record: Option<&Value>, attention: &mut bool) {
     if crate::opencode::enabled(home) {
-        match crate::opencode::mcp_status(home) {
-            Ok(Some(state)) if state == "connected" => finding(
-                "ok",
-                "opencode runtime MCP",
-                "alter-bridge server connected in the OpenCode service",
-                "none",
-            ),
-            Ok(state) => {
-                *attention = true;
-                finding(
-                    "attention",
-                    "opencode runtime MCP",
-                    &format!(
-                        "alter-bridge server {}",
-                        state.as_deref().unwrap_or("not registered")
-                    ),
-                    "keep the daemon running; it re-registers on its next discovery pass",
-                );
-            }
-            Err(error) => {
-                *attention = true;
-                finding(
-                    "attention",
-                    "opencode service",
-                    &error,
-                    "start OpenCode so its background service runs, then rerun doctor",
-                );
-            }
-        }
+        finding(
+            "ok",
+            "opencode setup",
+            "recorded for the saved broker; the daemon announces actors through the local service",
+            "none",
+        );
+        finding(
+            "unchecked",
+            "opencode runtime",
+            "local service reachability and notice delivery not probed",
+            "start OpenCode so its background service runs, then test delivery manually",
+        );
     } else if setup_record.is_some_and(|value| value.get("opencode").is_some()) {
         *attention = true;
         finding(
@@ -667,6 +643,40 @@ fn inspect_local_daemon(home: &Path, attention: &mut bool) {
             );
         }
     }
+    let socket = ipc::socket_path(home);
+    match std::fs::symlink_metadata(&socket) {
+        Ok(metadata)
+            if metadata.file_type().is_socket()
+                && metadata.uid() == config::uid()
+                && metadata.mode() & 0o077 == 0 =>
+        {
+            finding(
+                "ok",
+                "daemon socket",
+                "owner-only Unix socket present; CLI commands reach the broker through it",
+                "none",
+            )
+        }
+        Ok(_) => {
+            *attention = true;
+            finding(
+                "attention",
+                "daemon socket",
+                "unexpected file type, owner or permissions",
+                "alter-bridge daemon restart; inspect ~/.local/state/alter-bridge privately",
+            );
+        }
+        Err(_) => {
+            *attention = true;
+            finding(
+                "attention",
+                "daemon socket",
+                "absent; broker commands return daemon_unavailable",
+                "alter-bridge daemon restart",
+            );
+        }
+    }
+
     match daemon::observed_state(home).as_deref() {
         Some("connected") => finding(
             "ok",
@@ -720,228 +730,194 @@ fn inspect_local_daemon(home: &Path, attention: &mut bool) {
     }
 }
 
-/// Probes broker health, device state, and native registration within one shared deadline.
+/// Asks the daemon for one broker read within what is left of the shared probe deadline.
+fn ask(home: &Path, command: Command, started: Instant) -> Result<Value, ErrorDetail> {
+    let remaining = PROBE_BUDGET.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(ErrorDetail {
+            code: ErrorCode::Unavailable,
+            message: "shared probe deadline exhausted".into(),
+        });
+    }
+
+    ipc::call_within(home, LocalCommand::Broker(command), remaining)
+}
+
+/// Probes broker health, device state, and native registration through the daemon socket.
 fn inspect_remote(
     home: &Path,
     broker: Option<&str>,
     device: Option<&str>,
-    token: Option<&str>,
+    enrolled: bool,
     attention: &mut bool,
 ) {
-    if let Some(url) = broker {
-        let started = Instant::now();
-        for (route, subject, expected) in [
-            ("/healthz", "broker reachability", "ok"),
-            ("/readyz", "broker readiness", "ready"),
-        ] {
-            let remaining = PROBE_BUDGET.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                *attention = true;
-                finding(
-                    "unknown",
-                    subject,
-                    "shared probe deadline exhausted",
-                    "check broker service and rerun alter-bridge doctor",
-                );
-                continue;
-            }
-            match api::Client::with_timeout(url, remaining).public_status(route, expected) {
-                Ok(true) => finding(
-                    "ok",
-                    subject,
-                    "HTTP 200 and expected health payload",
-                    "none",
-                ),
-                Ok(false) => {
-                    *attention = true;
-                    finding(
-                        "attention",
-                        subject,
-                        "unexpected HTTP status or health payload",
-                        "check broker service and rerun alter-bridge doctor",
-                    );
-                }
-                Err(error) => {
-                    *attention = true;
-                    finding(
-                        "unknown",
-                        subject,
-                        &error.public_message(),
-                        "check broker URL, TLS trust, and service; rerun alter-bridge doctor",
-                    );
-                }
-            }
-        }
-        if let Some(token) = token {
-            let remaining = PROBE_BUDGET.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                *attention = true;
-                finding(
-                    "unknown",
-                    "device state",
-                    "shared probe deadline exhausted",
-                    "rerun alter-bridge doctor",
-                );
-            } else {
-                let client = api::Client::with_timeout(url, remaining);
-                match client.status(token) {
-                    Ok(status)
-                        if Some(status.device_id.as_str()) == device
-                            && status.generation > 0
-                            && (!status.connected || status.state == DeviceState::Active) =>
-                    {
-                        let state = match status.state {
-                            DeviceState::Issued => "issued",
-                            DeviceState::Active => "active",
-                            DeviceState::Revoked => "revoked",
-                        };
-                        if status.state != DeviceState::Active {
-                            *attention = true;
-                        }
-                        finding(
-                            if status.state == DeviceState::Active {
-                                "ok"
-                            } else {
-                                "attention"
-                            },
-                            "device state",
-                            state,
-                            "if issued, start the configured daemon; if revoked, connect a new device with a fresh pairing code",
-                        );
-                        finding(
-                            if status.connected { "ok" } else { "attention" },
-                            "broker accepted WS",
-                            if status.connected {
-                                "accepted"
-                            } else {
-                                "none observed"
-                            },
-                            "alter-bridge daemon status; inspect daemon log; restart daemon if needed",
-                        );
-                        if !status.connected {
-                            *attention = true;
-                        }
-                        if status.state == DeviceState::Active {
-                            let remaining = PROBE_BUDGET.saturating_sub(started.elapsed());
-                            if remaining.is_zero() {
-                                *attention = true;
-                                finding(
-                                    "unknown",
-                                    "native registration",
-                                    "shared probe deadline exhausted",
-                                    "rerun alter-bridge doctor",
-                                );
-                            } else {
-                                match api::Client::with_timeout(url, remaining).sessions(token) {
-                                    Ok(sessions) if !sessions.is_empty() => {
-                                        finding(
-                                            "ok",
-                                            "native registration",
-                                            "owned bindings recorded; live provider execution unchecked",
-                                            "none",
-                                        );
-
-                                        inspect_codex_origins(home, &sessions);
-                                    }
-                                    Ok(_) => {
-                                        finding(
-                                            "unchecked",
-                                            "native registration",
-                                            "no explicitly participating contexts; device and MCP remain independent",
-                                            "invoke the native abg-connect-context skill only for a chat that should participate",
-                                        );
-                                    }
-                                    Err(error) => {
-                                        *attention = true;
-                                        finding(
-                                            "unknown",
-                                            "native registration",
-                                            &error.public_message(),
-                                            "reopen provider and rerun alter-bridge doctor",
-                                        );
-                                    }
-                                }
-                            }
-                        } else {
-                            finding(
-                                "unchecked",
-                                "native registration",
-                                "not queried for inactive credential",
-                                "start daemon and reopen provider, then rerun alter-bridge doctor",
-                            );
-                        }
-                    }
-                    Ok(_) => {
-                        *attention = true;
-                        finding(
-                            "attention",
-                            "device state",
-                            "broker returned an inconsistent device identity or lifecycle",
-                            "inspect private config and broker status; reconnect deliberately only after resolving the conflict",
-                        );
-                    }
-                    Err(api::CallError::Status {
-                        status: 401,
-                        code: Some(alter_bridge_protocol::ErrorCode::DeviceRevoked),
-                    }) => {
-                        *attention = true;
-                        finding(
-                            "attention",
-                            "device state",
-                            "revoked",
-                            "alter-bridge connect device <url> --hexid <code> [--id <device>]",
-                        );
-                    }
-                    Err(api::CallError::Status {
-                        status: 401,
-                        code: Some(alter_bridge_protocol::ErrorCode::Unauthenticated),
-                    }) => {
-                        *attention = true;
-                        finding(
-                            "attention",
-                            "device state",
-                            "saved token not authenticated",
-                            "inspect private config and broker; reconnect with a new pairing code if the token is invalid",
-                        );
-                    }
-                    Err(api::CallError::Status {
-                        code: Some(alter_bridge_protocol::ErrorCode::IdentityConflict),
-                        ..
-                    }) => {
-                        *attention = true;
-                        finding(
-                            "attention",
-                            "device state",
-                            "device identity conflict",
-                            "inspect registered device ownership before reconnecting",
-                        );
-                    }
-                    Err(error) => {
-                        *attention = true;
-                        finding(
-                            "unknown",
-                            "device state",
-                            &error.public_message(),
-                            "inspect private config, broker, and daemon log; rerun alter-bridge doctor",
-                        );
-                    }
-                }
-            }
-        } else {
-            finding(
-                "unchecked",
-                "device state",
-                "no saved token",
-                "alter-bridge connect device <url> --hexid <code> [--id <device>]",
-            );
-        }
-    } else {
+    if broker.is_none() {
         finding(
             "unchecked",
             "remote checks",
             "validated broker URL unavailable",
             "repair private config and rerun alter-bridge doctor",
         );
+        return;
+    }
+
+    let started = Instant::now();
+    for (command, subject, expected) in [
+        (Command::Health {}, "broker reachability", "ok"),
+        (Command::Ready {}, "broker readiness", "ready"),
+    ] {
+        match ask(home, command, started) {
+            Ok(value) if value["status"] == expected => finding(
+                "ok",
+                subject,
+                "daemon relayed the expected protocol status",
+                "none",
+            ),
+            Ok(_) => {
+                *attention = true;
+                finding(
+                    "attention",
+                    subject,
+                    "unexpected protocol status",
+                    "check broker service and rerun alter-bridge doctor",
+                );
+            }
+            Err(error) => {
+                *attention = true;
+                finding(
+                    "unknown",
+                    subject,
+                    &crate::describe(&error),
+                    "check that the daemon runs (alter-bridge daemon status), then the broker URL, TLS trust and service",
+                );
+            }
+        }
+    }
+
+    if !enrolled {
+        finding(
+            "unchecked",
+            "device state",
+            "no saved token",
+            "alter-bridge connect device <url> --hexid <code> [--id <device>]",
+        );
+        return;
+    }
+
+    let status = ask(home, Command::Status {}, started).and_then(|value| {
+        serde_json::from_value::<DeviceStatusResponse>(value).map_err(|_| ErrorDetail {
+            code: ErrorCode::Internal,
+            message: "daemon returned an unexpected status shape".into(),
+        })
+    });
+    let status = match status {
+        Ok(status)
+            if Some(status.device_id.as_str()) == device
+                && status.generation > 0
+                && (!status.connected || status.state == DeviceState::Active) =>
+        {
+            status
+        }
+        Ok(_) => {
+            *attention = true;
+            finding(
+                "attention",
+                "device state",
+                "broker returned an inconsistent device identity or lifecycle",
+                "inspect private config and broker status; reconnect deliberately only after resolving the conflict",
+            );
+            return;
+        }
+        Err(error) => {
+            *attention = true;
+            let (detail, repair) = match error.code {
+                ErrorCode::DeviceRevoked => (
+                    "revoked".to_string(),
+                    "alter-bridge connect device <url> --hexid <code> [--id <device>]",
+                ),
+                ErrorCode::Unauthenticated => (
+                    "saved token not authenticated".to_string(),
+                    "inspect private config and broker; reconnect with a new pairing code if the token is invalid",
+                ),
+                ErrorCode::IdentityConflict => (
+                    "device identity conflict".to_string(),
+                    "inspect registered device ownership before reconnecting",
+                ),
+                _ => (
+                    crate::describe(&error),
+                    "inspect daemon status, broker and daemon log; rerun alter-bridge doctor",
+                ),
+            };
+            finding("attention", "device state", &detail, repair);
+            return;
+        }
+    };
+
+    let state = match status.state {
+        DeviceState::Issued => "issued",
+        DeviceState::Active => "active",
+        DeviceState::Revoked => "revoked",
+    };
+    let active = status.state == DeviceState::Active;
+    if !active || !status.connected {
+        *attention = true;
+    }
+    finding(
+        if active { "ok" } else { "attention" },
+        "device state",
+        state,
+        "if issued, start the configured daemon; if revoked, connect a new device with a fresh pairing code",
+    );
+    finding(
+        if status.connected { "ok" } else { "attention" },
+        "broker accepted WS",
+        if status.connected {
+            "accepted"
+        } else {
+            "none observed"
+        },
+        "alter-bridge daemon status; inspect daemon log; restart daemon if needed",
+    );
+    if !active {
+        finding(
+            "unchecked",
+            "native registration",
+            "not queried for inactive credential",
+            "start daemon and reopen provider, then rerun alter-bridge doctor",
+        );
+        return;
+    }
+
+    let sessions = ask(home, Command::Sessions {}, started).map(|value| {
+        serde_json::from_value::<Vec<alter_bridge_protocol::Author>>(value["sessions"].clone())
+            .unwrap_or_default()
+    });
+    match sessions {
+        Ok(sessions) if !sessions.is_empty() => {
+            finding(
+                "ok",
+                "native registration",
+                "owned bindings recorded; live provider execution unchecked",
+                "none",
+            );
+
+            inspect_codex_origins(home, &sessions);
+        }
+        Ok(_) => finding(
+            "unchecked",
+            "native registration",
+            "no explicitly participating contexts; device and native setup remain independent",
+            "invoke the native abg-connect-context skill only for a chat that should participate",
+        ),
+        Err(error) => {
+            *attention = true;
+            finding(
+                "unknown",
+                "native registration",
+                &crate::describe(&error),
+                "reopen provider and rerun alter-bridge doctor",
+            );
+        }
     }
 }
 
@@ -980,7 +956,9 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         preferences
             .as_ref()
             .and_then(|file| file.device_id.as_deref()),
-        preferences.as_ref().and_then(|file| file.token.as_deref()),
+        preferences
+            .as_ref()
+            .is_some_and(|file| file.token.is_some()),
         &mut attention,
     );
     if attention {
