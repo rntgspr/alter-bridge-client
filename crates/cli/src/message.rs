@@ -53,6 +53,8 @@ fn actor(home: &Path, reference: &str, context: &str) -> Result<Identity, Exit> 
 }
 
 /// Resolves a recipient against the shared directory, excluding probe bindings.
+/// An unmatched plain reference that is a valid identity goes to the broker as an exact ID,
+/// so it reports whether that ID is unregistered or no longer participating.
 fn recipient(home: &Path, reference: &str) -> Result<Identity, Exit> {
     let directory: alter_bridge_protocol::DirectoryResponse =
         ipc::broker_as(home, Command::Directory {}, "send")?;
@@ -63,7 +65,28 @@ fn recipient(home: &Path, reference: &str) -> Result<Identity, Exit> {
         .map(|entry| (entry.binding, entry.device_id))
         .collect();
 
-    probe::resolve("send", reference, &candidates).map(Author::identity)
+    match probe::resolve("send", reference, &candidates) {
+        Ok(binding) => Ok(binding.identity()),
+        // Only an unmatched reference passes through; an ambiguous name stays an error.
+        Err(_)
+            if !reference.starts_with('#')
+                && (Identity {
+                    id: reference.into(),
+                })
+                .is_valid()
+                && candidates
+                    .iter()
+                    .all(|(binding, _)| binding.name != reference) =>
+        {
+            Ok(Identity {
+                id: reference.into(),
+            })
+        }
+        Err(Exit::Failure(message)) => Err(Exit::Failure(format!(
+            "{message}; names follow the chat title and can change, so check `alter-bridge who --all` or send to the exact ID"
+        ))),
+        Err(other) => Err(other),
+    }
 }
 
 /// Reports whether a failed mutation may have committed and is safe to repeat unchanged.
