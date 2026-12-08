@@ -381,7 +381,7 @@ fn join_assistant(
 
 /// Moves one owned binding to a new native ID by leaving the old one and then joining the new one.
 pub(crate) fn reconnect(args: &[String], home: &Path) -> Result<(), Exit> {
-    let usage = "usage: abg reconnect context --provider codex|claude|opencode --previous-id <old-native-id> --id <new-trusted-native-id> [--name <friendly-name>]\nMessages, rooms and cursors stay with the old ID; nothing is migrated.\n";
+    let usage = "usage: abg reconnect context --provider codex|claude|opencode --previous-id <old-native-id> --id <new-trusted-native-id> [--name <friendly-name>]\n       abg reconnect context --provider codex|claude|opencode --id <new-trusted-native-id> --name <friendly-name>\nMessages, rooms and cursors stay with the old ID; nothing is migrated.\n";
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         print!("{usage}");
         return Ok(());
@@ -398,6 +398,15 @@ pub(crate) fn reconnect(args: &[String], home: &Path) -> Result<(), Exit> {
         }
     }
     let valid = |id: &&str| Identity { id: (*id).into() }.is_valid();
+    if previous.is_none() {
+        let (Some(id), Some(name)) = (
+            id.filter(valid),
+            name.filter(|name| !name.trim().is_empty()),
+        ) else {
+            return Err(Exit::Usage(usage.into()));
+        };
+        return reconnect_by_name(home, provider, id, name);
+    }
     let (Some(previous), Some(id)) = (previous.filter(valid), id.filter(valid)) else {
         return Err(Exit::Usage(usage.into()));
     };
@@ -450,6 +459,94 @@ pub(crate) fn reconnect(args: &[String], home: &Path) -> Result<(), Exit> {
         "reconnect",
     )?;
     println!("{result}");
+
+    Ok(())
+}
+
+/// Without confirmation (`auto_reconnect`, default true): leaves this device's other participating
+/// chats named `name`, then joins `id` under that name; with none, this is a first join.
+fn reconnect_by_name(
+    home: &Path,
+    provider: Option<&str>,
+    id: &str,
+    name: &str,
+) -> Result<(), Exit> {
+    let preferences = config::preferences(home).map_err(Exit::Failure)?;
+    if !preferences.auto_reconnect.unwrap_or(true) {
+        println!(
+            "{}",
+            serde_json::json!({"outcome":"confirmation_required", "auto_reconnect":false, "next":"resolve the previous ID, confirm with the user, then rerun with --previous-id"})
+        );
+        return Ok(());
+    }
+    if preferences.token.is_none() {
+        println!(
+            "{}",
+            serde_json::json!({"outcome":"device_required", "next":"invoke abg-connect-device"})
+        );
+        return Ok(());
+    }
+    let Some(native) = provider.and_then(|provider| provider.parse::<Provider>().ok()) else {
+        return Err(Exit::Failure("reconnect: --provider is required".into()));
+    };
+    if !crate::session::is_full_id(native, id) {
+        return Err(Exit::Failure(
+            "reconnect: --id does not have the native session form".into(),
+        ));
+    }
+    let status = device_status(home, "reconnect")?;
+    if status.state != DeviceState::Active || !status.connected {
+        println!(
+            "{}",
+            serde_json::json!({"outcome":"device_pending", "device_connected":false, "next":"invoke abg-connect-device once, then resume"})
+        );
+        return Ok(());
+    }
+    if let Err(diagnostic) = setup::verify_native_setup(native, home) {
+        println!(
+            "{}",
+            serde_json::json!({"outcome":"pending", "diagnostic":diagnostic, "next":"run alter-bridge config for this provider, reopen it, then reconnect"})
+        );
+        return Ok(());
+    }
+
+    let mut left = Vec::new();
+    for binding in owned_sessions(home)? {
+        if binding.name != name || binding.id == id {
+            continue;
+        }
+        ipc::broker(
+            home,
+            Command::Leave {
+                actor: binding.identity(),
+            },
+            "leave",
+        )?;
+        if let Err(error) = trust::clear_actor(home, &binding.id) {
+            eprintln!("alter-bridge: {error}");
+        }
+        left.push(binding.id);
+    }
+
+    let actor = Identity { id: id.into() };
+    let response: DeviceSessionResponse = ipc::broker_as(
+        home,
+        Command::Join {
+            actor: actor.clone(),
+            name: name.into(),
+            context: ContextType::Cli,
+        },
+        "join",
+    )?;
+    if response.actor != actor || response.device_id != status.device_id {
+        return Err(Exit::Failure(
+            "broker returned a different context identity".into(),
+        ));
+    }
+    println!(
+        "{}",
+        serde_json::json!({"outcome":"reconnected", "actor":actor, "name":name, "left":left})
+    );
 
     Ok(())
 }

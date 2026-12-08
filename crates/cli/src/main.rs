@@ -39,9 +39,12 @@ commands:
   disconnect device --hexid <six lowercase hex> [--id <saved-device>]
   disconnect context --id <native-id>
   reconnect context --provider codex|claude|opencode --previous-id <old-id> --id <new-native-id> [--name <friendly-name>]
+  reconnect context --provider codex|claude|opencode --id <new-native-id> --name <friendly-name>
+        with auto_reconnect (default true): leave this device's other chats with that name, then join
   config codex|claude [--assets /absolute/package-root]  preview and install native hooks and skills
   config opencode  preview and record daemon-managed OpenCode integration
   config show  print saved local preferences without secrets (offline)
+  config auto-reconnect [true|false]  print or set name-based reconnect without confirmation
   doctor  inspect local setup and nonactivating broker state (0 observed healthy, 1 attention, 2 invocation)
   who [--all]  list participating broker sessions (connected devices by default)
   hook codex|claude [--register-only]  native lifecycle hook
@@ -130,6 +133,9 @@ fn dispatch(args: &[String]) -> Result<(), Exit> {
             Some((mode, args)) if mode == "context" => connect::reconnect(args, &home),
             _ => Err(Exit::Usage(USAGE.into())),
         },
+        "config" if rest.first().is_some_and(|mode| mode == "auto-reconnect") => {
+            config::auto_reconnect(&rest[1..], &home)
+        }
         "config" if rest.first().is_some_and(|mode| mode == "show") => {
             config::show(&rest[1..], &home)
         }

@@ -38,6 +38,9 @@ pub(crate) struct ConfigFile {
     pub disconnect_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<serde_json::Value>,
+    /// Reconnect by name without confirmation; absent means true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_reconnect: Option<bool>,
 }
 
 /// Contents and filesystem identity used to detect concurrent replacements or edits.
@@ -82,6 +85,7 @@ impl ConfigFile {
             token: None,
             disconnect_key: None,
             setup: None,
+            auto_reconnect: None,
         }
     }
 
@@ -502,7 +506,41 @@ pub(crate) fn show(args: &[String], home: &Path) -> Result<(), crate::Exit> {
             "url": file.url,
             "device_id": file.device_id,
             "enrolled": file.token.is_some(),
+            "auto_reconnect": file.auto_reconnect.unwrap_or(true),
         })
+    );
+
+    Ok(())
+}
+
+/// Prints or sets the `auto_reconnect` preference (`true` when absent).
+pub(crate) fn auto_reconnect(args: &[String], home: &Path) -> Result<(), crate::Exit> {
+    let usage = "usage: alter-bridge config auto-reconnect [true|false]\n";
+    let value = match args {
+        [] => None,
+        [value] if value == "true" => Some(true),
+        [value] if value == "false" => Some(false),
+        _ => return Err(crate::Exit::Usage(usage.into())),
+    };
+    let current = match value {
+        None => {
+            preferences(home)
+                .map_err(crate::Exit::Failure)?
+                .auto_reconnect
+        }
+        Some(value) => {
+            let mut transaction = Transaction::open(home).map_err(crate::Exit::Failure)?;
+            transaction.file.auto_reconnect = Some(value);
+            transaction
+                .save()
+                .map_err(|error| crate::Exit::Failure(error.message))?;
+            Some(value)
+        }
+    };
+
+    println!(
+        "{}",
+        serde_json::json!({"auto_reconnect": current.unwrap_or(true)})
     );
 
     Ok(())
