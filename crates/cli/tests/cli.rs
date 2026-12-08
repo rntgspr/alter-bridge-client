@@ -566,9 +566,14 @@ fn hook_daemon(kind: &'static str) -> Script {
                     "author": {"id": "chat-b", "name": "beta"}, "message_id": "m-1",
                     "message_type": "message", "room": "r1", "position": 3, "replay": false,
                 });
-                if kind == "receipt" {
-                    ping["receipt"] =
-                        json!({"recipient": {"id": "chat-b"}, "sent_at": "t0", "read_at": "t1"});
+                if matches!(kind, "read" | "delivered") {
+                    ping["notice_kind"] = json!("receipt");
+                    ping["receipt"] = json!({
+                        "recipient": {"id": "chat-b"}, "sent_at": "t0", "delivered_at": "t1",
+                    });
+                    if kind == "read" {
+                        ping["receipt"]["read_at"] = json!("t2");
+                    }
                 }
                 json!({"ok": {"ping": ping}})
             }
@@ -606,11 +611,14 @@ fn hook_notices_point_to_cli_inbox_without_mcp() {
     assert!(!context.contains("MCP"), "{context}");
     drop(home);
 
-    let home = Home::new();
-    let _daemon = Daemon::start(&home, hook_daemon("receipt"));
-    let context = hook_context(&home, "UserPromptSubmit", "hi");
-    assert!(context.contains("read receipt"), "{context}");
-    assert!(!context.contains("MCP"), "{context}");
+    for state in ["read", "delivered"] {
+        let home = Home::new();
+        let _daemon = Daemon::start(&home, hook_daemon(state));
+        let context = hook_context(&home, "UserPromptSubmit", "hi");
+        let receipt = format!("alter-bridge: {state} receipt for m-1. No action needed.");
+        assert_eq!(context.lines().last(), Some(receipt.as_str()));
+        assert!(!context.contains("MCP"), "{context}");
+    }
 }
 
 #[test]

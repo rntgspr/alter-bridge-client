@@ -56,20 +56,8 @@ pub(crate) fn notice(ping: &Ping, home: &Path) -> String {
         };
 
         return format!(
-            "alter-bridge: {state} receipt (metadata-only fact snapshot) for msgid {} in room {} at position {}, recipient {}. Sent: {}; local notification submission: {}; committed inbox retrieval: {}. Facts are cumulative; read takes precedence over delivered regardless of snapshot arrival order. This proves neither network receipt, comprehension nor execution. No inbox fetch, reply, consumption ACK or execution PIN is required for this receipt.",
-            ping.message_id,
-            ping.room,
-            ping.position,
-            serde_json::to_string(&facts.recipient).expect("identity serializes"),
-            facts.sent_at,
-            facts
-                .delivered_at
-                .as_deref()
-                .unwrap_or("not observed in this snapshot"),
-            facts
-                .read_at
-                .as_deref()
-                .unwrap_or("not observed in this snapshot")
+            "alter-bridge: {state} receipt for {}. No action needed.",
+            ping.message_id
         );
     }
 
