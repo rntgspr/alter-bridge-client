@@ -48,7 +48,7 @@ commands:
   hold <actor>  hold an owned context (no wake-ups until release)
   release <actor>  release a held owned context
   probe <actor> [message] [--local] [--async]  send a no-reply wake-up test (--local rings this device only, no broker write)
-  trust grant|revoke|list --id <self> [--peer <id>] [--name <name>]  local peer trust (24h)
+  trust grant|revoke|list --id <self> [--peer <id>] [--name <name>]  local peer trust (7 days)
 
 Every broker operation goes through the local daemon socket; the CLI never starts the daemon.
 <self> is an exact ID, name or device::name of a chat owned by this device; it is a caller

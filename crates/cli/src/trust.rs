@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::Exit;
 
 const TRUST_NAME: &str = "alter-bridge-trust.json";
-const TTL_SECS: u64 = 86_400;
+const TTL_SECS: u64 = 7 * 86_400;
+/// Lead time of the closing-window warning for expired grants.
+const CLOSING_SECS: u64 = 86_400;
 const RETAIN_SECS: u64 = 7 * 86_400;
 const USAGE: &str = "usage: alter-bridge trust grant --id <self> --peer <id> [--name <name>]\n       alter-bridge trust revoke --id <self> --peer <id>\n       alter-bridge trust list --id <self>\n";
 
@@ -146,7 +148,7 @@ pub(crate) fn closing(home: &Path, actor: &str) -> Vec<Peer> {
                     name: entry.name,
                     expires_at: entry.expires_at + RETAIN_SECS,
                 })
-                .filter(|peer| peer.expires_at > at && peer.expires_at <= at + TTL_SECS)
+                .filter(|peer| peer.expires_at > at && peer.expires_at <= at + CLOSING_SECS)
                 .collect()
         })
         .unwrap_or_default()
