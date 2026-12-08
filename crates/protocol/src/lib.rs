@@ -400,6 +400,9 @@ pub struct Ping {
     pub room: String,
     pub position: u64,
     pub replay: bool,
+    /// Broker fact: the author is an assistant context bound to the recipient's own device.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub author_local_assistant: bool,
 }
 
 /// Wire protocol version sent in `hello` and every local request.

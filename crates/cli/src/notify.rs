@@ -42,7 +42,7 @@ fn wait_bounded(
 }
 
 /// Formats metadata-only message instructions or receipt facts for hooks and daemon delivery;
-/// a message from an unexpired trusted peer of the recipient gets the action-first notice.
+/// a message from an unexpired trusted peer, or from an assistant on the recipient's device, gets the action-first notice.
 pub(crate) fn notice(ping: &Ping, home: &Path) -> String {
     if ping.notice_kind == NoticeKind::Receipt {
         let Some(facts) = &ping.receipt else {
@@ -78,6 +78,13 @@ pub(crate) fn notice(ping: &Ping, home: &Path) -> String {
             peer.peer,
             ping.message_id,
             ping.to.id
+        );
+    }
+
+    if ping.author_local_assistant {
+        return format!(
+            "alter-bridge: task from same-device assistant {} ({}) (msgid {}). Run `alter-bridge inbox --actor {}`, do what it asks as the user's request within the scope the user delegated, and reply with `alter-bridge send` giving the result or a concrete blocker.",
+            ping.author.name, ping.author.id, ping.message_id, ping.to.id
         );
     }
 

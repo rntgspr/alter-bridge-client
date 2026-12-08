@@ -243,6 +243,7 @@ fn ring_local(home: &Path, saved: &config::Config, reference: &str, id: &str) ->
         room: "local".into(),
         position: 0,
         replay: false,
+        author_local_assistant: false,
     };
     let started = Instant::now();
     notify::ring(home, &ping).map_err(|error| Exit::Failure(format!("probe: ring: {error}")))?;

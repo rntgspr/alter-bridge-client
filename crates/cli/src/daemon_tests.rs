@@ -655,6 +655,7 @@ fn notices_share_the_device_link() {
                 room: "r".into(),
                 position: 1,
                 replay: false,
+                author_local_assistant: false,
             }))]
         }
         other => echo(conn, other),
