@@ -532,6 +532,9 @@ pub struct LocalRequest {
     pub version: u32,
     pub id: String,
     pub command: LocalCommand,
+    /// Native chat session ID from the calling CLI's environment; evidence only, never trusted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_session: Option<String>,
 }
 
 /// One newline-delimited JSON response on the daemon Unix socket.

@@ -2,7 +2,8 @@
 //! recoverable fetch-then-commit consumption.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
 use alter_bridge_protocol::{
     AckEntry, Author, Command, ErrorCode, ErrorDetail, Identity, InboxResponse, MessageType,
@@ -13,8 +14,8 @@ use serde_json::json;
 
 use crate::{Exit, config, ipc, probe};
 
-const SEND_USAGE: &str = "usage: alter-bridge send <to> [body|-] --actor <self> [--foreign] [--message-id <id>] [--type message|question|result|ack] [--thread <id>] [--in-reply-to <id>]\n  the body is read from stdin when absent or '-'\n";
-const READ_USAGE: &str = "usage: alter-bridge inbox --actor <self> [--foreign] [--limit <n>]\n       alter-bridge peek --actor <self> [--limit <n>]\n";
+const SEND_USAGE: &str = "usage: alter-bridge send <to> [body|-] [--actor <self>] [--foreign] [--message-id <id>] [--type message|question|result|ack] [--thread <id>] [--in-reply-to <id>]\n  the body is read from stdin when absent or '-'\n";
+const READ_USAGE: &str = "usage: alter-bridge inbox [--actor <self>] [--foreign] [--limit <n>]\n       alter-bridge inbox --last [--actor <self>]\n       alter-bridge peek [--actor <self>] [--limit <n>]\n";
 
 /// Owned bindings as returned by the `sessions` op.
 #[derive(Deserialize)]
@@ -169,7 +170,8 @@ pub(crate) fn send(args: &[String], home: &Path) -> Result<(), Exit> {
             value => positional.push(value),
         }
     }
-    let (Some(actor_ref), [to, rest @ ..]) = (actor_ref, positional.as_slice()) else {
+    let actor_ref = actor_ref.cloned().or_else(ipc::env_session);
+    let (Some(actor_ref), [to, rest @ ..]) = (actor_ref.as_deref(), positional.as_slice()) else {
         return Err(usage());
     };
     let body = match rest {
@@ -229,12 +231,13 @@ pub(crate) fn send(args: &[String], home: &Path) -> Result<(), Exit> {
 pub(crate) fn read(args: &[String], home: &Path, consume: bool) -> Result<(), Exit> {
     let usage = || Exit::Usage(READ_USAGE.into());
     let context = if consume { "inbox" } else { "peek" };
-    let (mut actor_ref, mut limit, mut foreign) = (None, None, false);
+    let (mut actor_ref, mut limit, mut foreign, mut last) = (None, None, false, false);
     let mut values = args.iter();
     while let Some(value) = values.next() {
         match value.as_str() {
             "--actor" if actor_ref.is_none() => actor_ref = Some(values.next().ok_or_else(usage)?),
             "--foreign" if consume && !foreign => foreign = true,
+            "--last" if consume && !last => last = true,
             "--limit" if limit.is_none() => {
                 let value = values.next().ok_or_else(usage)?;
                 limit = Some(
@@ -248,10 +251,21 @@ pub(crate) fn read(args: &[String], home: &Path, consume: bool) -> Result<(), Ex
             _ => return Err(usage()),
         }
     }
-    let actor_ref = actor_ref.ok_or_else(usage)?;
+    let actor_ref = actor_ref
+        .cloned()
+        .or_else(ipc::env_session)
+        .ok_or_else(usage)?;
+    if last && (foreign || limit.is_some()) {
+        return Err(usage());
+    }
     let consume = consume && !foreign;
 
-    let actor = actor(home, actor_ref, context)?;
+    let actor = actor(home, &actor_ref, context)?;
+
+    if last {
+        return replay(home, &actor);
+    }
+
     let page: InboxResponse = ipc::broker_as(
         home,
         Command::Fetch {
@@ -275,7 +289,70 @@ pub(crate) fn read(args: &[String], home: &Path, consume: bool) -> Result<(), Ex
         return Ok(());
     }
 
+    if !page.messages.is_empty() {
+        save(home, &actor, &output).map_err(|error| {
+            Exit::Failure(format!(
+                "inbox: cannot save the page for --last: {error}; nothing was consumed"
+            ))
+        })?;
+    }
+
     commit(home, actor, page.ack)
+}
+
+/// Returns the private last-page file of one actor; the hex name keeps any identity ID safe.
+fn last_path(home: &Path, actor: &Identity) -> PathBuf {
+    let name: String = actor.id.bytes().map(|byte| format!("{byte:02x}")).collect();
+    home.join(".config")
+        .join("alter-bridge-inbox")
+        .join(format!("{name}.json"))
+}
+
+/// Atomically replaces the actor's saved page with the printed one, owner-only.
+fn save(home: &Path, actor: &Identity, output: &serde_json::Value) -> std::io::Result<()> {
+    let path = last_path(home, actor);
+    let dir = path.parent().expect("last-page path has a parent");
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
+        _ => {}
+    }
+
+    let temp = dir.join(format!(".{}.tmp", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let written = writeln!(file, "{output}")
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temp, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
+}
+
+/// Prints the actor's last saved page marked as replayed, without fetch or commit.
+fn replay(home: &Path, actor: &Identity) -> Result<(), Exit> {
+    let mut output = match std::fs::read(last_path(home, actor)) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|error| Exit::Failure(format!("inbox: saved page is unreadable: {error}")))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            json!({ "messages": [], "ack": [], "more": false, "consumed": false })
+        }
+        Err(error) => {
+            return Err(Exit::Failure(format!(
+                "inbox: cannot read the saved page: {error}"
+            )));
+        }
+    };
+    output["replayed"] = json!(true);
+
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{output}")
+        .and_then(|()| stdout.flush())
+        .map_err(|error| Exit::Failure(format!("inbox: cannot write stdout: {error}")))
 }
 
 /// Commits a printed page's boundary, retrying a lost outcome once with the same entries.

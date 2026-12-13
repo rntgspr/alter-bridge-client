@@ -30,10 +30,10 @@ const USAGE: &str = "usage: alter-bridge <command> [args]
   alter-bridge --version  print the client package version
 commands:
   daemon  manage device WebSocket (run | status | stop | restart | install | uninstall)
-  send <to> [body|-] --actor <self> [--foreign] [--message-id <id>] [--type message|question|result|ack] [--thread <id>] [--in-reply-to <id>]
+  send <to> [body|-] [--actor <self>] [--foreign] [--message-id <id>] [--type message|question|result|ack] [--thread <id>] [--in-reply-to <id>]
         body from the argument, or from stdin when absent or '-'; prints {message_id} first, then the result
-  inbox --actor <self> [--foreign] [--limit <n>]  fetch, print, then consume (--foreign never consumes)
-  peek --actor <self> [--limit <n>]  fetch and print without consuming
+  inbox [--actor <self>] [--foreign] [--limit <n>]  fetch, print, then consume (--foreign never consumes)
+  peek [--actor <self>] [--limit <n>]  fetch and print without consuming
   connect device [url] [--hexid <six lowercase hex>] [--id <device>]
   connect context --provider codex|claude|opencode --id <native-id> --name <friendly-name> [--status]
   disconnect device --hexid <six lowercase hex> [--id <saved-device>]

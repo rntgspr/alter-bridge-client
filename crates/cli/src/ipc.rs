@@ -65,19 +65,35 @@ pub(crate) fn unbind(home: &Path) {
     }
 }
 
-/// Returns the user ID of the connected peer.
+/// Returns the user ID and, when the OS reports it, the process ID of the connected peer.
 #[cfg(target_os = "macos")]
-fn peer_uid(stream: &UnixStream) -> Option<u32> {
+fn peer_credentials(stream: &UnixStream) -> Option<(u32, Option<u32>)> {
     let (mut uid, mut gid) = (0, 0);
     // SAFETY: the descriptor is a live socket and both pointers are valid for writes.
     let result = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    if result != 0 {
+        return None;
+    }
 
-    (result == 0).then_some(uid)
+    let mut pid: libc::pid_t = 0;
+    let mut length = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: the descriptor is a live socket and the buffer matches the reported length.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut length,
+        )
+    };
+
+    Some((uid, (result == 0 && pid > 0).then_some(pid as u32)))
 }
 
-/// Returns the user ID of the connected peer.
+/// Returns the user ID and, when the OS reports it, the process ID of the connected peer.
 #[cfg(not(target_os = "macos"))]
-fn peer_uid(stream: &UnixStream) -> Option<u32> {
+fn peer_credentials(stream: &UnixStream) -> Option<(u32, Option<u32>)> {
     let mut credentials = libc::ucred {
         pid: 0,
         uid: 0,
@@ -95,7 +111,101 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
         )
     };
 
-    (result == 0).then_some(credentials.uid)
+    (result == 0).then_some((
+        credentials.uid,
+        (credentials.pid > 0).then_some(credentials.pid as u32),
+    ))
+}
+
+/// Returns the native chat session ID that the agent host exported to this process.
+///
+/// Claude Code sets `CLAUDE_CODE_SESSION_ID`; Codex sets `CODEX_THREAD_ID`. Both equal the binding ID.
+pub(crate) fn env_session() -> Option<String> {
+    ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.is_empty())
+}
+
+/// Returns the actor ID that a local command acts as, when it names one.
+fn command_actor(command: &LocalCommand) -> Option<&str> {
+    let LocalCommand::Broker(command) = command else {
+        return None;
+    };
+
+    match command {
+        Command::Join { actor, .. }
+        | Command::Leave { actor }
+        | Command::Reconnect { actor, .. }
+        | Command::Hold { actor }
+        | Command::Release { actor }
+        | Command::Fetch { actor, .. }
+        | Command::Commit { actor, .. }
+        | Command::InboxCheck { actor } => Some(&actor.id),
+        Command::Send(request) => Some(&request.actor.id),
+        _ => None,
+    }
+}
+
+/// Returns the provider name (`claude` or `codex`) of the nearest provider ancestor of `pid`.
+///
+/// Walks one `ps` snapshot of the process table; `None` when no provider ancestor exists.
+fn provider_ancestor(pid: u32) -> Option<&'static str> {
+    let output = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,ppid=,comm="])
+        .output()
+        .ok()?;
+    let table: std::collections::HashMap<u32, (u32, String)> =
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let pid = fields.next()?.parse().ok()?;
+                let ppid = fields.next()?.parse().ok()?;
+                let comm = fields.collect::<Vec<_>>().join(" ");
+                Some((pid, (ppid, comm)))
+            })
+            .collect();
+
+    let mut current = pid;
+    for _ in 0..64 {
+        let (parent, comm) = table.get(&current)?;
+        let name = comm.rsplit('/').next().unwrap_or(comm);
+        if let Some(provider) = ["claude", "codex"].into_iter().find(|p| *p == name) {
+            return Some(provider);
+        }
+        if *parent <= 1 || *parent == current {
+            return None;
+        }
+        current = *parent;
+    }
+
+    None
+}
+
+/// Logs a warning when the caller's evidence does not bind it to the requested actor; never rejects.
+///
+/// Evidence: the env session ID sent by the CLI and a `claude` or `codex` ancestor of the peer PID.
+fn check_caller(pid: Option<u32>, command: &LocalCommand, caller_session: Option<&str>) {
+    let Some(actor) = command_actor(command) else {
+        return;
+    };
+
+    match caller_session {
+        Some(session) if session == actor => {}
+        Some(session) => crate::daemon::log(&format!(
+            "caller check: actor {actor} differs from caller session {session} (pid {pid:?})"
+        )),
+        None => crate::daemon::log(&format!(
+            "caller check: actor {actor} requested without a caller session (pid {pid:?})"
+        )),
+    }
+
+    if pid.and_then(provider_ancestor).is_none() {
+        crate::daemon::log(&format!(
+            "caller check: actor {actor} requested by pid {pid:?} without a claude or codex ancestor"
+        ));
+    }
 }
 
 /// Accepts same-UID clients until `stop` is set; each connection is served on its own threads.
@@ -115,7 +225,10 @@ pub(crate) fn serve(listener: UnixListener, stop: &AtomicBool, handler: Handler)
             }
         };
 
-        if peer_uid(&stream) != Some(config::uid()) || stream.set_nonblocking(false).is_err() {
+        let Some((uid, pid)) = peer_credentials(&stream) else {
+            continue;
+        };
+        if uid != config::uid() || stream.set_nonblocking(false).is_err() {
             continue;
         }
         if open.fetch_add(1, Ordering::AcqRel) >= limits::IPC_CONNECTIONS {
@@ -126,7 +239,7 @@ pub(crate) fn serve(listener: UnixListener, stop: &AtomicBool, handler: Handler)
         let handler = Arc::clone(&handler);
         let open = Arc::clone(&open);
         std::thread::spawn(move || {
-            connection(stream, handler);
+            connection(stream, handler, pid);
             open.fetch_sub(1, Ordering::AcqRel);
         });
     }
@@ -165,7 +278,9 @@ fn readable_id(line: &[u8]) -> Option<String> {
 }
 
 /// Serves one local connection: pipelined requests, out-of-order responses, bounded pending.
-fn connection(stream: UnixStream, handler: Handler) {
+///
+/// `pid` is the peer process ID, used only for the log-only caller check.
+fn connection(stream: UnixStream, handler: Handler, pid: Option<u32>) {
     let Ok(mut output) = stream.try_clone() else {
         return;
     };
@@ -232,6 +347,8 @@ fn connection(stream: UnixStream, handler: Handler) {
             }
             continue;
         }
+
+        check_caller(pid, &request.command, request.caller_session.as_deref());
 
         let sender = responses.clone();
         let counter = Arc::clone(&pending);
@@ -309,6 +426,7 @@ pub(crate) fn call_within(
         version: PROTOCOL_VERSION,
         id: id.clone(),
         command,
+        caller_session: env_session(),
     };
     let mut text = serde_json::to_vec(&request).expect("local requests serialize");
     text.push(b'\n');

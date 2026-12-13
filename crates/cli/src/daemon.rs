@@ -53,7 +53,7 @@ struct Ringer {
 }
 
 /// Writes one log line, prefixed with the Unix time in seconds, to stderr; launchd appends it to the daemon log.
-fn log(line: &str) {
+pub(crate) fn log(line: &str) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs());
