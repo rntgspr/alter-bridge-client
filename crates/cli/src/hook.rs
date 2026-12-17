@@ -10,7 +10,7 @@ use serde_json::json;
 
 use crate::{Exit, describe, ipc, notify, session, trust};
 
-const HOOK_USAGE: &str = "usage: alter-bridge hook codex|claude [--register-only]\n";
+const HOOK_USAGE: &str = "usage: alter-bridge hook codex|claude|kimi [--register-only]\n";
 const HOOK_BYTES: u64 = 64 * 1024;
 const NETWORK_BUDGET: Duration = Duration::from_secs(2);
 
@@ -28,7 +28,11 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         _ => return Err(Exit::Usage(HOOK_USAGE.into())),
     };
     let platform = match provider.parse() {
-        Ok(platform @ (session::Provider::Codex | session::Provider::Claude)) => platform,
+        Ok(
+            platform @ (session::Provider::Codex
+            | session::Provider::Claude
+            | session::Provider::Kimi),
+        ) => platform,
         _ => return Err(Exit::Usage(HOOK_USAGE.into())),
     };
     let mut bytes = Vec::new();

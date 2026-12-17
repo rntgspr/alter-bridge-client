@@ -8,7 +8,7 @@ description: Explicitly join the current native chat to Alter Bridge.
 This is an explicit opt-in operation. Startup, normal prompts, hooks and discovery never authorize joining.
 
 1. Obtain the current exact neutral actor ID from trusted lifecycle/hook context. Never infer it from cwd, names, recent sessions or another chat. Without it, stop and explain that a bare terminal has no native identity. An explicit operator-supplied ID is operator input, not cryptographic model attestation.
-2. Determine the native provider, then run `abg connect context --provider <codex|claude|opencode> --id <trusted-id> --status`. Retain inputs for this operation.
+2. Determine the native provider, then run `abg connect context --provider <codex|claude|kimi|opencode> --id <trusted-id> --status`. Retain inputs for this operation.
 3. If device_required/device_pending, invoke the installed `abg-connect-device` skill once, carrying the supplied URL/hexid. Resume only after accepted device connection succeeds. Cancellation, missing input or failure stops this flow; do not recursively invoke skills or loop enrollment.
 4. Inspect native configuration. Run `abg config <provider>` only when the status reports it missing and honor its preview, confirmation, ownership and trust gates. Never overwrite unrelated/unowned edits. After setup, return pending with instructions to reopen/reload the provider so its hooks load, and invoke this skill again.
 5. Confirm the `alter-bridge` command runs in this chat's shell. If it does not, report pending; do not join.

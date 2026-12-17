@@ -268,6 +268,9 @@ pub fn ring(home: &Path, ping: &Ping) -> Result<(), String> {
     match session::resolve_provider(home, &ping.to.id)? {
         session::Provider::Codex => ring_codex(ping, &notice),
         session::Provider::Claude => ring_claude(home, ping, &notice),
+        session::Provider::Kimi => {
+            crate::kimi::notify(home, &ping.to.id, &ping.notification_id, &notice)
+        }
         session::Provider::OpenCode => crate::opencode::synthetic(
             home,
             &ping.to.id,

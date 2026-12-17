@@ -35,12 +35,19 @@ binding owned by this device directly, writes nothing to the broker and carries
 no body. Recipients see a metadata-only probe notice with no reply expected.
 
 After a native chat restart or clear issues a new session ID, run
-`abg reconnect context --provider <codex|claude|opencode> --previous-id <old-id> --id <new-id> [--name <friendly-name>]`
+`abg reconnect context --provider <codex|claude|kimi|opencode> --previous-id <old-id> --id <new-id> [--name <friendly-name>]`
 (or the `abg-reconnect-context` skill). It refuses identical IDs and an old ID
 that is not an owned binding of this device, leaves the old binding, then joins
 the new ID with the old name unless `--name` is given. Leave and join outcomes
 are reported separately; a failed join prints "old left, new not joined" and the
 retry command. Messages, rooms and cursors stay with the old ID.
+
+## Kimi Code chats
+
+Kimi Code v2.7.0 or newer exposes the authenticated local Kimi Agent Protocol
+through the desktop app or `kimi web`. The daemon discovers unarchived sessions
+and queues metadata-only prompts through KAP without starting or stopping Kimi.
+The prompt hook remains the unread fallback when no KAP server is running.
 
 ## ChatGPT.app Codex chats
 

@@ -202,10 +202,26 @@ fn inspect_provider(
         config: user_config,
         ..
     } = native.layout(home).expect("managed provider has a layout");
-    let repair = if native == Provider::Codex {
-        "alter-bridge config codex; reopen Codex"
-    } else {
-        "alter-bridge config claude; reopen Claude"
+    if native == Provider::Kimi {
+        let binary = crate::session::find_on_path("kimi")
+            .unwrap_or_else(|| home.join(".kimi-code/bin/kimi"));
+        if crate::session::is_executable(&binary) {
+            finding("ok", "kimi binary", &binary.display().to_string(), "none");
+        } else {
+            *attention = true;
+            finding(
+                "attention",
+                "kimi binary",
+                "not found on PATH or at ~/.kimi-code/bin/kimi",
+                "install Kimi Code CLI v2.7.0 or newer",
+            );
+        }
+    }
+    let repair = match native {
+        Provider::Codex => "alter-bridge config codex; reopen Codex",
+        Provider::Claude => "alter-bridge config claude; reopen Claude",
+        Provider::Kimi => "alter-bridge config kimi; reopen Kimi",
+        _ => "alter-bridge config claude; reopen Claude",
     };
     let manifest: Value =
         serde_json::from_str(include_str!("../../../native-assets/manifest.json"))
@@ -232,6 +248,13 @@ fn inspect_provider(
     } else {
         None
     };
+    let kimi_document = if native == Provider::Kimi {
+        config_bytes
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| text.parse::<DocumentMut>().ok())
+    } else {
+        None
+    };
     let claude_config = if native == Provider::Claude {
         config_bytes
             .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
@@ -243,10 +266,12 @@ fn inspect_provider(
         codex_document
             .as_ref()
             .is_some_and(setup::codex_plugin_enabled)
-    } else {
+    } else if native == Provider::Claude {
         hook_value
             .as_ref()
             .is_some_and(setup::claude_plugin_enabled)
+    } else {
+        false
     };
     let bridge_hook = hook_value
         .as_ref()
@@ -259,17 +284,26 @@ fn inspect_provider(
         .filter_map(|group| group.get("hooks").and_then(Value::as_array))
         .flatten()
         .filter_map(|handler| handler.get("command").and_then(Value::as_str))
-        .any(|command| command.contains("alter-bridge"));
-    let legacy_entry =
-        config_bytes.is_some_and(|bytes| setup::legacy_entry(native, bytes).is_some());
+        .any(|command| command.contains("alter-bridge"))
+        || kimi_document.as_ref().is_some_and(|document| {
+            document["hooks"]
+                .as_array_of_tables()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry.get("command")?.as_str())
+                .any(|command| command.contains("alter-bridge"))
+        });
+    let legacy_entry = native != Provider::Kimi
+        && config_bytes.is_some_and(|bytes| setup::legacy_entry(native, bytes).is_some());
     if setup_record.is_none()
         && skill_states.iter().all(|state| matches!(state, Ok(None)))
         && !legacy_plugin
         && !bridge_hook
         && !legacy_entry
-        && (matches!(&hooks_state, Ok(None)) || hook_value.is_some())
+        && (matches!(&hooks_state, Ok(None)) || hook_value.is_some() || kimi_document.is_some())
         && (matches!(&config_state, Ok(None))
             || codex_document.is_some()
+            || kimi_document.is_some()
             || claude_config.is_some())
         && hooks_state.is_ok()
         && config_state.is_ok()
@@ -390,7 +424,21 @@ fn inspect_provider(
         );
     }
     let label = format!("{provider} hooks");
-    if let Some(value) = &hook_value {
+    if native == Provider::Kimi {
+        let valid = kimi_document.is_some()
+            && hook_bytes.is_some_and(|bytes| setup::verify_hooks(native, bytes));
+        if valid {
+            finding("ok", &label, "owned lifecycle TOML entries", "none");
+        } else {
+            *attention = true;
+            finding(
+                "attention",
+                &label,
+                "missing, invalid, or unowned lifecycle TOML entries",
+                repair,
+            );
+        }
+    } else if let Some(value) = &hook_value {
         let valid = hook_bytes.is_some_and(|bytes| setup::verify_hooks(native, bytes))
             && !(native == Provider::Claude && setup::claude_hooks_blocked(value));
         if valid {

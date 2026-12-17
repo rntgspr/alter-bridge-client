@@ -1,18 +1,19 @@
 {
-  "version": "0.13.0",
+  "version": "0.14.0",
   "files": {
     "native-assets/claude-hooks.json": "4688256201729ed7a5348d8477725b4a159abcf5218649dd4bcc6970bb539105",
     "native-assets/codex-hooks.json": "c5e89ef8da4d255663efe3a971f607493f494af6a4e4d59b20de4a57ab83d2a2",
-    "skills/abg-connect-context/SKILL.md": "7e7cb9056802f29028c4613abf691d3a2d41d2660dec35ec54240dafd7a46a95",
+    "native-assets/kimi-hooks.toml": "602f38721d2b41bf479b5e1e573425c4d53219e65629d726fa4f04885b82c95b",
+    "skills/abg-connect-context/SKILL.md": "fae601715a7062ddc8d5f499389e103b80ce7a9c35f21f81d58b3fb8374df86d",
     "skills/abg-connect-device/SKILL.md": "32489db0c8258fe3050018d7875e94a0854f1b3e55966d5765d6b5d2e4616ebc",
     "skills/abg-disconnect-context/SKILL.md": "e87782a5398bd4d9aa2cc35f364a1828a912cc1c3e5c9bb5902ba9c35f8ad378",
     "skills/abg-disconnect-device/SKILL.md": "6b87796291a474b108b68148f5c4b0ac62e51aa549c1baf01ed125f33185bf84",
     "skills/abg-doctor/SKILL.md": "f6af65716d93287a4a578968b630101452c3d20194d2dbf519924f260a107c33",
     "skills/abg-hold-context/SKILL.md": "3df242c773943d83d39cb2ea15021f26a2901f9747900abdc391c46d559c6c31",
-    "skills/abg-reconnect-context/SKILL.md": "58732cc38bd4c9b27ed8c8f2e97211e79c20de1d9706a63ab9a86a04599e39e8",
+    "skills/abg-reconnect-context/SKILL.md": "e4119c306f38e1e0e4390963cb7e0bac17a24fe0a394d02b9ac55af9b6bcd690",
     "skills/abg-release-context/SKILL.md": "dc46eb9c6d8ac4d16971bd5f7220b29907658a71456c7c7439517828feb1dc25",
     "skills/abg-trust/SKILL.md": "6d79f7dac37548ea65aab9e49e67cd9e1b95b83332143e6787f42621df1d29d9",
     "skills/abg-who/SKILL.md": "a7f976cab07935a9b31b6848e8713974d159d5f0fba23947fca3607754ec7e06",
-    "skills/abg/SKILL.md": "3d686f3301ca3cbd154bf984e640915588bf44b929405dc1a1c24f3900b74f73"
+    "skills/abg/SKILL.md": "45e8c9bd577945b9c9c3f0d8640bb2d39a0e0ba75fb4afc1c485cf423daa1d1c"
   }
 }

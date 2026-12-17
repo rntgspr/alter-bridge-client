@@ -8,7 +8,7 @@ version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' C
 paths=$(mktemp)
 trap 'rm -f "$paths"' EXIT HUP INT TERM
 
-for path in native-assets/claude-hooks.json native-assets/codex-hooks.json; do
+for path in native-assets/claude-hooks.json native-assets/codex-hooks.json native-assets/kimi-hooks.toml; do
   [ -f "$path" ] && [ ! -L "$path" ] || { printf 'hook asset is missing or linked: %s\n' "$path" >&2; exit 1; }
   printf '%s\n' "$path" >> "$paths"
 done
@@ -25,7 +25,7 @@ done
 
 while IFS= read -r path; do
   case "$path" in
-    skills/*/*|native-assets/claude-hooks.json|native-assets/codex-hooks.json) ;;
+    skills/*/*|native-assets/claude-hooks.json|native-assets/codex-hooks.json|native-assets/kimi-hooks.toml) ;;
     *) printf 'invalid native asset path: %s\n' "$path" >&2; exit 1 ;;
   esac
   case "$path" in *[!A-Za-z0-9_./-]*|*/../*|*/./*|*//*|*/.) printf 'unsafe native asset path: %s\n' "$path" >&2; exit 1 ;; esac

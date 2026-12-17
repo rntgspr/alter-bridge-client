@@ -119,12 +119,16 @@ fn peer_credentials(stream: &UnixStream) -> Option<(u32, Option<u32>)> {
 
 /// Returns the native chat session ID that the agent host exported to this process.
 ///
-/// Claude Code sets `CLAUDE_CODE_SESSION_ID`; Codex sets `CODEX_THREAD_ID`. Both equal the binding ID.
+/// Claude Code, Codex and Kimi export their native session ID to child processes.
 pub(crate) fn env_session() -> Option<String> {
-    ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"]
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|value| !value.is_empty())
+    [
+        "CLAUDE_CODE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "KIMI_CODE_SESSION_ID",
+    ]
+    .iter()
+    .filter_map(|name| std::env::var(name).ok())
+    .find(|value| !value.is_empty())
 }
 
 /// Returns the actor ID that a local command acts as, when it names one.
@@ -171,7 +175,7 @@ fn provider_ancestor(pid: u32) -> Option<&'static str> {
     for _ in 0..64 {
         let (parent, comm) = table.get(&current)?;
         let name = comm.rsplit('/').next().unwrap_or(comm);
-        if let Some(provider) = ["claude", "codex"].into_iter().find(|p| *p == name) {
+        if let Some(provider) = ["claude", "codex", "kimi"].into_iter().find(|p| *p == name) {
             return Some(provider);
         }
         if *parent <= 1 || *parent == current {

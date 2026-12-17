@@ -203,7 +203,7 @@ fn owned_sessions(home: &Path) -> Result<Vec<alter_bridge_protocol::Author>, Exi
 
 /// Performs explicit operator/native context control; arguments do not attest model identity.
 pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), Exit> {
-    let usage = "usage: abg connect context --provider codex|claude|opencode --id <trusted-native-id> --name <friendly-name> [--type cli|app] [--status]\nabg connect context --type assistant --name <assistant-name> [--id <id>]\nabg disconnect context --id <trusted-native-id>\nUse the native connection skill for the current chat; explicit --id is operator input, not identity attestation.\n";
+    let usage = "usage: abg connect context --provider codex|claude|kimi|opencode --id <trusted-native-id> --name <friendly-name> [--type cli|app] [--status]\nabg connect context --type assistant --name <assistant-name> [--id <id>]\nabg disconnect context --id <trusted-native-id>\nUse the native connection skill for the current chat; explicit --id is operator input, not identity attestation.\n";
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         print!("{usage}");
         return Ok(());
@@ -381,7 +381,7 @@ fn join_assistant(
 
 /// Moves one owned binding to a new native ID by leaving the old one and then joining the new one.
 pub(crate) fn reconnect(args: &[String], home: &Path) -> Result<(), Exit> {
-    let usage = "usage: abg reconnect context --provider codex|claude|opencode --previous-id <old-native-id> --id <new-trusted-native-id> [--name <friendly-name>]\n       abg reconnect context --provider codex|claude|opencode --id <new-trusted-native-id> --name <friendly-name>\nMessages, rooms and cursors stay with the old ID; nothing is migrated.\n";
+    let usage = "usage: abg reconnect context --provider codex|claude|kimi|opencode --previous-id <old-native-id> --id <new-trusted-native-id> [--name <friendly-name>]\n       abg reconnect context --provider codex|claude|kimi|opencode --id <new-trusted-native-id> --name <friendly-name>\nMessages, rooms and cursors stay with the old ID; nothing is migrated.\n";
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         print!("{usage}");
         return Ok(());

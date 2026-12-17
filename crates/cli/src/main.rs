@@ -10,6 +10,7 @@ mod doctor;
 mod hold;
 mod hook;
 mod ipc;
+mod kimi;
 mod launchd;
 mod message;
 mod notify;
@@ -35,19 +36,19 @@ commands:
   inbox [--actor <self>] [--foreign] [--limit <n>]  fetch, print, then consume (--foreign never consumes)
   peek [--actor <self>] [--limit <n>]  fetch and print without consuming
   connect device [url] [--hexid <six lowercase hex>] [--id <device>]
-  connect context --provider codex|claude|opencode --id <native-id> --name <friendly-name> [--status]
+  connect context --provider codex|claude|kimi|opencode --id <native-id> --name <friendly-name> [--status]
   disconnect device --hexid <six lowercase hex> [--id <saved-device>]
   disconnect context --id <native-id>
-  reconnect context --provider codex|claude|opencode --previous-id <old-id> --id <new-native-id> [--name <friendly-name>]
-  reconnect context --provider codex|claude|opencode --id <new-native-id> --name <friendly-name>
+  reconnect context --provider codex|claude|kimi|opencode --previous-id <old-id> --id <new-native-id> [--name <friendly-name>]
+  reconnect context --provider codex|claude|kimi|opencode --id <new-native-id> --name <friendly-name>
         with auto_reconnect (default true): leave this device's other chats with that name, then join
-  config codex|claude [--assets /absolute/package-root]  preview and install native hooks and skills
+  config codex|claude|kimi [--assets /absolute/package-root]  preview and install native hooks and skills
   config opencode  preview and record daemon-managed OpenCode integration
   config show  print saved local preferences without secrets (offline)
   config auto-reconnect [true|false]  print or set name-based reconnect without confirmation
   doctor  inspect local setup and nonactivating broker state (0 observed healthy, 1 attention, 2 invocation)
   who [--all]  list participating broker sessions (connected devices by default)
-  hook codex|claude [--register-only]  native lifecycle hook
+  hook codex|claude|kimi [--register-only]  native lifecycle hook
   hold <actor>  hold an owned context (no wake-ups until release)
   release <actor>  release a held owned context
   probe <actor> [message] [--local] [--async]  send a no-reply wake-up test (--local rings this device only, no broker write)

@@ -13,18 +13,20 @@ use serde::Deserialize;
 pub(crate) enum Provider {
     Claude,
     Codex,
+    Kimi,
     OpenCode,
 }
 
 impl Provider {
     /// Providers whose native setup the CLI manages with skills and hooks.
-    pub(crate) const MANAGED: [Provider; 2] = [Provider::Codex, Provider::Claude];
+    pub(crate) const MANAGED: [Provider; 3] = [Provider::Codex, Provider::Claude, Provider::Kimi];
 
     /// Returns the provider's command-line name.
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
+            Provider::Kimi => "kimi",
             Provider::OpenCode => "opencode",
         }
     }
@@ -34,6 +36,7 @@ impl Provider {
         match self {
             Provider::Codex => Some("CODEX_HOME"),
             Provider::Claude => Some("CLAUDE_CONFIG_DIR"),
+            Provider::Kimi => Some("KIMI_CODE_HOME"),
             Provider::OpenCode => None,
         }
     }
@@ -43,6 +46,7 @@ impl Provider {
         let default = match self {
             Provider::Codex => ".codex",
             Provider::Claude => ".claude",
+            Provider::Kimi => ".kimi-code",
             Provider::OpenCode => return None,
         };
         let overridden = std::env::var_os(self.root_env()?).map(PathBuf::from);
@@ -52,6 +56,12 @@ impl Provider {
             Provider::Codex => Layout {
                 skill_root: home.join(".agents"),
                 hooks: root.join("hooks.json"),
+                config: root.join("config.toml"),
+                root,
+            },
+            Provider::Kimi => Layout {
+                skill_root: home.join(".agents"),
+                hooks: root.join("config.toml"),
                 config: root.join("config.toml"),
                 root,
             },
@@ -76,6 +86,7 @@ impl std::str::FromStr for Provider {
         match value {
             "claude" => Ok(Provider::Claude),
             "codex" => Ok(Provider::Codex),
+            "kimi" => Ok(Provider::Kimi),
             "opencode" => Ok(Provider::OpenCode),
             _ => Err(()),
         }
@@ -446,8 +457,28 @@ pub(crate) fn is_full_id(provider: Provider, id: &str) -> bool {
                     group.len() == length && group.bytes().all(|b| b.is_ascii_hexdigit())
                 })
         }
+        Provider::Kimi => {
+            let Some(uuid) = id.strip_prefix("session_") else {
+                return false;
+            };
+            let groups: Vec<&str> = uuid.split('-').collect();
+            let lengths = [8, 4, 4, 4, 12];
+
+            groups.len() == lengths.len()
+                && groups.iter().zip(lengths).all(|(group, length)| {
+                    group.len() == length
+                        && group
+                            .bytes()
+                            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                })
+        }
         Provider::OpenCode => crate::opencode::is_session_id(id),
     }
+}
+
+/// Reports whether KAP can resolve one exact live Kimi session.
+fn kimi_session_exists(home: &Path, id: &str) -> bool {
+    crate::kimi::contains(home, id).unwrap_or(false)
 }
 
 /// Reads only currently loaded Codex thread IDs from the running provider daemon, bounded to three seconds.
@@ -592,6 +623,9 @@ pub(crate) fn resolve_provider(home: &Path, id: &str) -> Result<Provider, String
     if crate::opencode::is_session_id(id) {
         return Ok(Provider::OpenCode);
     }
+    if kimi_session_exists(home, id) {
+        return Ok(Provider::Kimi);
+    }
     let claude = find_claude_socket(home, id)?.is_some();
     let open = codex_open_threads().is_ok_and(|ids| ids.iter().any(|open| open == id));
     let app = !open
@@ -690,6 +724,10 @@ pub(crate) fn active(home: &Path) -> (Vec<Author>, Vec<String>) {
     active.extend(app);
 
     active.retain(|author| is_full_id(Provider::Claude, &author.id));
+    active.extend(crate::kimi::active(home).unwrap_or_else(|error| {
+        errors.push(error);
+        Vec::new()
+    }));
     active.extend(crate::opencode::active(home).unwrap_or_else(|error| {
         errors.push(error);
         Vec::new()

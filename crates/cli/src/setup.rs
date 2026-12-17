@@ -104,6 +104,7 @@ fn valid_manifest(manifest: &Manifest) -> bool {
     for hook in [
         "native-assets/claude-hooks.json",
         "native-assets/codex-hooks.json",
+        "native-assets/kimi-hooks.toml",
     ] {
         if !manifest.files.contains_key(hook) {
             return false;
@@ -115,8 +116,12 @@ fn valid_manifest(manifest: &Manifest) -> bool {
             return false;
         }
         if path.starts_with("native-assets/") {
-            if path != "native-assets/claude-hooks.json" && path != "native-assets/codex-hooks.json"
-            {
+            if !matches!(
+                path.as_str(),
+                "native-assets/claude-hooks.json"
+                    | "native-assets/codex-hooks.json"
+                    | "native-assets/kimi-hooks.toml"
+            ) {
                 return false;
             }
             continue;
@@ -150,7 +155,7 @@ fn valid_manifest(manifest: &Manifest) -> bool {
 pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
     let usage = || {
         Exit::Usage(
-            "usage: alter-bridge config codex|claude|opencode [--assets /absolute/package-root]\n"
+            "usage: alter-bridge config codex|claude|kimi|opencode [--assets /absolute/package-root]\n"
                 .into(),
         )
     };
@@ -231,6 +236,13 @@ fn preflight(
                     "Codex user config disables hooks; enable them before native setup".into(),
                 ));
             }
+        }
+    } else if provider == Provider::Kimi {
+        if let Some(bytes) = read_existing(&layout.config).map_err(Exit::Failure)? {
+            std::str::from_utf8(&bytes)
+                .map_err(|_| Exit::Failure("invalid Kimi config UTF-8".into()))?
+                .parse::<DocumentMut>()
+                .map_err(|_| Exit::Failure("invalid Kimi config TOML".into()))?;
         }
     } else if let Some(bytes) = read_existing(&layout.hooks).map_err(Exit::Failure)? {
         let settings: Value = serde_json::from_slice(&bytes)
@@ -367,6 +379,32 @@ fn load_assets(context: &Context) -> Result<BTreeMap<String, Vec<u8>>, Exit> {
     Ok(assets)
 }
 
+/// Returns a digest recorded by any provider for one shared destination.
+fn recorded_digest<'a>(context: &'a Context, path: &Path) -> Option<&'a str> {
+    context
+        .preferences
+        .setup
+        .as_ref()?
+        .as_object()?
+        .values()
+        .filter_map(|record| record.get("files")?.as_object())
+        .find_map(|files| files.get(path.to_string_lossy().as_ref())?.as_str())
+}
+
+/// Reports whether another provider still owns one shared destination.
+fn recorded_elsewhere(context: &Context, path: &Path) -> bool {
+    context
+        .preferences
+        .setup
+        .as_ref()
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|setup| setup.iter())
+        .filter(|(provider, _)| provider.as_str() != context.provider.as_str())
+        .filter_map(|(_, record)| record.get("files")?.as_object())
+        .any(|files| files.contains_key(path.to_string_lossy().as_ref()))
+}
+
 /// Computes merged hooks, owned legacy MCP entry removal, skill files, and owned obsolete files without writing.
 fn plan(context: &Context, assets: BTreeMap<String, Vec<u8>>) -> Result<Plan, Exit> {
     let Context {
@@ -392,12 +430,21 @@ fn plan(context: &Context, assets: BTreeMap<String, Vec<u8>>) -> Result<Plan, Ex
             if register { " --register-only" } else { "" }
         )
     };
-    let hook_asset = format!("native-assets/{}-hooks.json", provider.as_str());
-    let template: Value = serde_json::from_slice(&assets[&hook_asset])
-        .map_err(|_| Exit::Failure("release hook template is invalid".into()))?;
+    let extension = if provider == Provider::Kimi {
+        "toml"
+    } else {
+        "json"
+    };
+    let hook_asset = format!("native-assets/{}-hooks.{extension}", provider.as_str());
     let old_hooks = read_existing(&layout.hooks).map_err(Exit::Failure)?;
-    let hooks_next =
-        merge_hooks(old_hooks.as_deref(), &template, &command).map_err(Exit::Failure)?;
+    let hooks_next = if provider == Provider::Kimi {
+        merge_kimi_hooks(old_hooks.as_deref(), &assets[&hook_asset], &command)
+    } else {
+        let template: Value = serde_json::from_slice(&assets[&hook_asset])
+            .map_err(|_| Exit::Failure("release hook template is invalid".into()))?;
+        merge_hooks(old_hooks.as_deref(), &template, &command)
+    }
+    .map_err(Exit::Failure)?;
 
     let mut changes = vec![Change {
         path: layout.hooks.clone(),
@@ -411,18 +458,17 @@ fn plan(context: &Context, assets: BTreeMap<String, Vec<u8>>) -> Result<Plan, Ex
         let path = layout.skill_root.join(&source);
         let previous = read_existing(&path).map_err(Exit::Failure)?;
         if let Some(old) = &previous {
-            if old != &next
-                && recorded
-                    .and_then(|files| files.get(path.to_str().unwrap_or_default()))
-                    .and_then(Value::as_str)
-                    != Some(digest(old).as_str())
-            {
+            let owned = recorded_digest(context, &path) == Some(digest(old).as_str());
+            if old != &next && !owned {
                 return Err(Exit::Failure(format!(
                     "{} has unowned edits; refusing replacement",
                     path.display()
                 )));
             }
-            if previous_record.is_none() && (context.offline_root.is_none() || old != &next) {
+            if previous_record.is_none()
+                && !owned
+                && (context.offline_root.is_none() || old != &next)
+            {
                 return Err(Exit::Failure(format!(
                     "{} exists without setup ownership; use matching offline assets for previewed reconciliation",
                     path.display()
@@ -460,6 +506,9 @@ fn plan(context: &Context, assets: BTreeMap<String, Vec<u8>>) -> Result<Plan, Ex
     if let Some(files) = recorded {
         for (path, expected) in files {
             let path = PathBuf::from(path);
+            if recorded_elsewhere(context, &path) {
+                continue;
+            }
             if changes.iter().any(|change| change.path == path) {
                 continue;
             }
@@ -890,7 +939,9 @@ fn read_bundled(root: &Path, path: &str) -> Result<Vec<u8>, String> {
 fn valid_manifest_path(path: &str) -> bool {
     if matches!(
         path,
-        "native-assets/claude-hooks.json" | "native-assets/codex-hooks.json"
+        "native-assets/claude-hooks.json"
+            | "native-assets/codex-hooks.json"
+            | "native-assets/kimi-hooks.toml"
     ) {
         return true;
     }
@@ -1006,6 +1057,9 @@ pub(crate) fn has_inline_codex_hooks(document: &DocumentMut) -> bool {
 /// Finds enabled legacy plugin declarations without changing provider policy.
 fn old_plugin(provider: Provider, layout: &Layout) -> Result<bool, String> {
     let bytes = read_existing(&layout.hooks)?;
+    if provider == Provider::Kimi {
+        return Ok(false);
+    }
     if provider == Provider::Claude {
         let settings: Value = bytes
             .as_deref()
@@ -1031,6 +1085,72 @@ fn old_plugin(provider: Provider, layout: &Layout) -> Result<bool, String> {
         }
         Ok(codex_plugin_enabled(&doc))
     }
+}
+
+/// Adds the two owned Kimi lifecycle entries while preserving unrelated TOML and comments.
+fn merge_kimi_hooks(
+    existing: Option<&[u8]>,
+    template: &[u8],
+    command: &dyn Fn(bool) -> String,
+) -> Result<Vec<u8>, String> {
+    let mut document = existing
+        .map(|bytes| {
+            std::str::from_utf8(bytes)
+                .map_err(|_| "invalid Kimi config UTF-8".to_string())?
+                .parse::<DocumentMut>()
+                .map_err(|_| "invalid Kimi config TOML".to_string())
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let template = std::str::from_utf8(template)
+        .map_err(|_| "invalid Kimi hook template UTF-8".to_string())?
+        .parse::<DocumentMut>()
+        .map_err(|_| "invalid Kimi hook template TOML".to_string())?;
+    let template_hooks = template["hooks"]
+        .as_array_of_tables()
+        .ok_or("Kimi hook template must contain an array of tables")?;
+
+    if document.get("hooks").is_none() {
+        document["hooks"] = Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
+    }
+    let hooks = document["hooks"]
+        .as_array_of_tables_mut()
+        .ok_or("Kimi hooks must be an array of tables")?;
+    for (event, register) in [("SessionStart", true), ("UserPromptSubmit", false)] {
+        let mut owned = template_hooks
+            .iter()
+            .find(|entry| entry.get("event").and_then(Item::as_str) == Some(event))
+            .cloned()
+            .ok_or("release Kimi hook template misses lifecycle event")?;
+        owned["command"] = toml_edit::value(command(register));
+        let matching: Vec<usize> = hooks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                entry
+                    .get("command")
+                    .and_then(Item::as_str)
+                    .is_some_and(|text| text.contains("alter-bridge") && text.contains(" hook "))
+                    .then_some(index)
+            })
+            .collect();
+        if matching.len() > 1 {
+            return Err(format!(
+                "multiple existing bridge hooks for {event}; reconcile manually"
+            ));
+        }
+        if let Some(index) = matching.first() {
+            if hooks.get(*index).map(ToString::to_string) != Some(owned.to_string()) {
+                return Err(format!(
+                    "existing bridge hook for {event} differs from owned definition; reconcile manually"
+                ));
+            }
+        } else {
+            hooks.push(owned);
+        }
+    }
+
+    Ok(document.to_string().into_bytes())
 }
 
 /// Adds exactly one owned command to each lifecycle event and preserves other handlers.
@@ -1107,14 +1227,19 @@ fn merge_hooks(
 
 /// Checks the installed owned hook groups against the bundled release template without writes.
 pub(crate) fn verify_hooks(provider: Provider, existing: &[u8]) -> bool {
-    let template = if provider == Provider::Codex {
-        include_bytes!("../../../native-assets/codex-hooks.json").as_slice()
+    let raw_template: &[u8] = match provider {
+        Provider::Codex => include_bytes!("../../../native-assets/codex-hooks.json"),
+        Provider::Kimi => include_bytes!("../../../native-assets/kimi-hooks.toml"),
+        _ => include_bytes!("../../../native-assets/claude-hooks.json"),
+    };
+    let template = if provider == Provider::Kimi {
+        None
     } else {
-        include_bytes!("../../../native-assets/claude-hooks.json").as_slice()
+        serde_json::from_slice::<Value>(raw_template).ok()
     };
-    let Ok(template) = serde_json::from_slice::<Value>(template) else {
+    if provider != Provider::Kimi && template.is_none() {
         return false;
-    };
+    }
     let Some(bin) = stable_bin()
         .as_deref()
         .and_then(Path::to_str)
@@ -1129,9 +1254,21 @@ pub(crate) fn verify_hooks(provider: Provider, existing: &[u8]) -> bool {
             if register { " --register-only" } else { "" }
         )
     };
-    let Ok(merged) = merge_hooks(Some(existing), &template, &command) else {
+    let merged = if provider == Provider::Kimi {
+        merge_kimi_hooks(Some(existing), raw_template, &command)
+    } else {
+        merge_hooks(
+            Some(existing),
+            template.as_ref().expect("JSON template"),
+            &command,
+        )
+    };
+    let Ok(merged) = merged else {
         return false;
     };
+    if provider == Provider::Kimi {
+        return merged == existing;
+    }
     let original: Result<Value, _> = serde_json::from_slice(existing);
     let result: Result<Value, _> = serde_json::from_slice(&merged);
     matches!((original, result), (Ok(before), Ok(after)) if before == after)
