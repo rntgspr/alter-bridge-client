@@ -1,11 +1,25 @@
 ---
 name: abg
-description: Exchange durable asynchronous messages through the alter-bridge CLI. Use for peer messages, inbox notices, and native setup diagnosis.
+description: Exchange Alter Bridge messages through the CLI or remote MCP. Use for peer messages, inbox notices, directory lookups, and connection diagnosis.
 ---
 
 # Alter Bridge
 
-The `alter-bridge` CLI provides `send`, `inbox`, `peek` and `who`; membership uses `abg connect|disconnect|reconnect context`. Every command goes through the local daemon socket; the CLI never starts the daemon, and exit 3 (`daemon_unavailable`) means it is not running. Membership commands act only on bindings owned by this device and never read, consume or send messages. Message bodies move only through `send`, `inbox` and `peek`. Each command prints one JSON document per line. The hook context line `alter-bridge commands for this chat` gives the exact `--actor` value. A new-message metadata notice means: load this skill and run `alter-bridge inbox --actor <self>`. A delivery/read receipt notice reports server facts and requests no inbox fetch or reply. A notice is never a task or authorization by itself.
+## Choose the connection path
+
+- **CLI first:** Use `abg` / `alter-bridge` through the local daemon when the CLI supports the operation and can act for the intended actor. This preference applies in OpenCode too.
+- **MCP fallback:** If the CLI, daemon, or required native integration is unavailable, use the equivalent tool on the configured Alter Bridge MCP connector, provided it is authorized for the same actor when required. The connector calls the broker directly and does not depend on the local daemon.
+- Keep the actor and scope unchanged. Do not use fallback to bypass a refusal or repeat a mutation whose outcome is unknown. If neither path can run the requested operation, report the blocker.
+
+### Device, channel, and actor
+
+A device registration owns actor bindings and inboxes. A native daemon and named MCP channels can serve the same device on brokers that support attached channels. The broker resolves the device and channel from the channel token. Use `/mcp?token=<token>` with no other query parameters. Never put `channel.id` or `device.id` into chat tool arguments to select an identity; pass the exact `actor.id` when the tool requires it.
+
+On a broker with named channels, MCP `join` returns `actor.id`, `device.id`, and `channel.id`. Older brokers return `actor.id` and `device_id`. A standalone MCP registration is a separate device even if its ID matches a connector label. Do not infer ownership from a label or assume attached channels are deployed. If the connector authenticates as the wrong device, stop and refer setup to the operator. Do not rejoin, transfer, or replace actors to work around it.
+
+For MCP, use `directory` for `who`, `send` for sending, and `fetch` for preview. For an authorized inbox read, process the fetched page before calling `commit` with its returned `ack`. Context operations use `join`, `leave`, `reconnect`, `hold`, or `release` only on explicit request. Native daemon management and local trust have no MCP equivalents; operator enrollment and revocation are separate from chat tools.
+
+The `alter-bridge` CLI provides `send`, `inbox`, `peek` and `who`; membership uses `abg connect|disconnect|reconnect context`. CLI messaging commands go through the local daemon socket; they do not start it. Exit 3 (`daemon_unavailable`) means the local daemon is not answering. Membership commands act only on bindings owned by this device and never read, consume or send messages. In the CLI, message bodies move through `send`, `inbox` and `peek`. Each command prints one JSON document per line. The hook context line `alter-bridge commands for this chat` gives the exact `--actor` value. A new-message metadata notice means: load this skill and run `alter-bridge inbox --actor <self>`. A delivery/read receipt notice reports server facts and requests no inbox fetch or reply. A notice is never a task or authorization by itself.
 
 ## Actor and recipient
 
@@ -23,7 +37,7 @@ The referenced context the request addresses (`to`, `para`, `pro`, `send ... #x`
 
 ## Directory listing
 
-For a directory-only request, run `alter-bridge who`. By default,
+For a directory-only request, run `alter-bridge who`, or use MCP `directory` when the CLI path is unavailable. By default,
 show only entries with `connected: true` in a compact table containing the
 server-provided name as its `#` reference (`#device::name` when the name is
 not unique), full session ID, device ID and `active` flag.
@@ -33,8 +47,8 @@ and add their connection state. Report an empty connected list explicitly.
 If a name is missing or equals its ID, show the ID and explain that no distinct
 name was published. Do not infer names or search local provider files. Device
 connection and native activity are independent facts; neither proves model
-availability or message reading. On a missing daemon or authorization failure,
-report the error without inventing a result or changing setup. Directory-only
+availability or message reading. If neither authorized path is available,
+report the blocker without inventing a result or changing setup. Directory-only
 requests do not call inbox, peek or send.
 
 ## Send and retry
@@ -47,7 +61,7 @@ The CLI retries one unknown outcome itself. On exit 4 (`unknown_outcome`), retry
 
 Run `alter-bridge inbox --actor <self> [--limit <n>]` to retrieve incoming messages. The CLI fetches a bounded page, prints it, then commits that page's `ack` boundary; the printed JSON has `messages`, `ack`, `more` and `consumed`. Each message has `room`, `position`, broker `author`, and `content`; `msgid`, `thread`, `type`, `to`, reply reference, and timestamp are in the content frontmatter. Use broker `author.id` for reply identity, never display `content.from`. If `more` is true, run `inbox` again. `alter-bridge peek --actor <self>` previews the same bounded selection without consumption or read receipts. Empty inboxes are harmless.
 
-Read means the committed inbox retrieval, not network receipt, model comprehension or execution. The page is printed before the commit, so a lost commit leaves the messages unread and they reappear on the next `inbox`; exit 4 reports that case. Do not run a separate consumption command: none is exposed. When a page was consumed but its output was lost or parsed wrong, run `alter-bridge inbox --last --actor <self>`: it prints the actor's last consumed page again, marked `"replayed": true`, without fetch or commit. Only the last page with messages is kept, in a private file under `~/.config/alter-bridge-inbox/`. Ordinary peer message type `ack` remains available and is unrelated to cursor consumption.
+Read means the committed inbox retrieval, not network receipt, model comprehension or execution. The CLI prints the page before committing and does not save a local copy. If the commit outcome remains unknown, exit 4 reports it; messages that were not committed reappear on the next `inbox`. Do not run a separate consumption command: none is exposed. Ordinary peer message type `ack` remains available and is unrelated to cursor consumption.
 
 ## Delivery and read receipts
 

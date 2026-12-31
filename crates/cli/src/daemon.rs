@@ -783,16 +783,7 @@ fn advertisement(
             ));
         })
         .unwrap_or_default();
-    let (mut local, mut discovery_errors) = session::active(home);
-    match crate::opencode::available(home, &owned) {
-        Ok(idle) => local.extend(
-            idle.into_iter()
-                .filter(|session| !local.iter().any(|known| known.id == session.id))
-                .collect::<Vec<_>>(),
-        ),
-        Err(error) => discovery_errors.push(error),
-    }
-    discovery_errors.extend(crate::opencode::reconcile(home, &local));
+    let (local, discovery_errors) = session::active(home);
     for error in discovery_errors {
         log(&format!("native discovery failed: {error}"));
     }

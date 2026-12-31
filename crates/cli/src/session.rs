@@ -14,7 +14,6 @@ pub(crate) enum Provider {
     Claude,
     Codex,
     Kimi,
-    OpenCode,
 }
 
 impl Provider {
@@ -27,7 +26,6 @@ impl Provider {
             Provider::Claude => "claude",
             Provider::Codex => "codex",
             Provider::Kimi => "kimi",
-            Provider::OpenCode => "opencode",
         }
     }
 
@@ -37,22 +35,23 @@ impl Provider {
             Provider::Codex => Some("CODEX_HOME"),
             Provider::Claude => Some("CLAUDE_CONFIG_DIR"),
             Provider::Kimi => Some("KIMI_CODE_HOME"),
-            Provider::OpenCode => None,
         }
     }
 
-    /// Returns the managed native setup file layout; OpenCode has none.
-    pub(crate) fn layout(self, home: &Path) -> Option<Layout> {
+    /// Returns the native setup file layout.
+    pub(crate) fn layout(self, home: &Path) -> Layout {
         let default = match self {
             Provider::Codex => ".codex",
             Provider::Claude => ".claude",
             Provider::Kimi => ".kimi-code",
-            Provider::OpenCode => return None,
         };
-        let overridden = std::env::var_os(self.root_env()?).map(PathBuf::from);
+        let overridden = self
+            .root_env()
+            .and_then(std::env::var_os)
+            .map(PathBuf::from);
         let root = overridden.clone().unwrap_or_else(|| home.join(default));
 
-        Some(match self {
+        match self {
             Provider::Codex => Layout {
                 skill_root: home.join(".agents"),
                 hooks: root.join("hooks.json"),
@@ -65,7 +64,7 @@ impl Provider {
                 config: root.join("config.toml"),
                 root,
             },
-            _ => Layout {
+            Provider::Claude => Layout {
                 skill_root: root.clone(),
                 hooks: root.join("settings.json"),
                 config: overridden.map_or_else(
@@ -74,7 +73,7 @@ impl Provider {
                 ),
                 root,
             },
-        })
+        }
     }
 }
 
@@ -87,7 +86,6 @@ impl std::str::FromStr for Provider {
             "claude" => Ok(Provider::Claude),
             "codex" => Ok(Provider::Codex),
             "kimi" => Ok(Provider::Kimi),
-            "opencode" => Ok(Provider::OpenCode),
             _ => Err(()),
         }
     }
@@ -472,7 +470,6 @@ pub(crate) fn is_full_id(provider: Provider, id: &str) -> bool {
                             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                 })
         }
-        Provider::OpenCode => crate::opencode::is_session_id(id),
     }
 }
 
@@ -620,9 +617,6 @@ fn codex_loaded_inner(
 
 /// Resolves an opaque ID against live native providers immediately before delivery.
 pub(crate) fn resolve_provider(home: &Path, id: &str) -> Result<Provider, String> {
-    if crate::opencode::is_session_id(id) {
-        return Ok(Provider::OpenCode);
-    }
     if kimi_session_exists(home, id) {
         return Ok(Provider::Kimi);
     }
@@ -647,7 +641,7 @@ pub(crate) fn resolve_provider(home: &Path, id: &str) -> Result<Provider, String
     }
 }
 
-/// Lists unambiguous active IDs from Claude sockets, Codex threads loaded by any codex process (control socket or open rollout) or reachable through a running ChatGPT.app, and running OpenCode sessions.
+/// Lists unambiguous active IDs from Claude sockets, reachable Codex threads and Kimi KAP.
 pub(crate) fn active(home: &Path) -> (Vec<Author>, Vec<String>) {
     let mut errors = Vec::new();
     let mut active: Vec<Author> = claude_agents(home)
@@ -725,10 +719,6 @@ pub(crate) fn active(home: &Path) -> (Vec<Author>, Vec<String>) {
 
     active.retain(|author| is_full_id(Provider::Claude, &author.id));
     active.extend(crate::kimi::active(home).unwrap_or_else(|error| {
-        errors.push(error);
-        Vec::new()
-    }));
-    active.extend(crate::opencode::active(home).unwrap_or_else(|error| {
         errors.push(error);
         Vec::new()
     }));

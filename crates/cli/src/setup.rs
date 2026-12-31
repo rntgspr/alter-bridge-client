@@ -30,7 +30,6 @@ struct Manifest {
 struct Record {
     version: String,
     tag: String,
-    broker: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     mcp_entry_sha256: Option<String>,
     files: BTreeMap<String, String>,
@@ -155,7 +154,7 @@ fn valid_manifest(manifest: &Manifest) -> bool {
 pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
     let usage = || {
         Exit::Usage(
-            "usage: alter-bridge config codex|claude|kimi|opencode [--assets /absolute/package-root]\n"
+            "usage: alter-bridge config codex|claude|kimi [--assets /absolute/package-root]\n"
                 .into(),
         )
     };
@@ -164,15 +163,8 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         [provider, flag, root] if flag == "--assets" => (provider, Some(PathBuf::from(root))),
         _ => return Err(usage()),
     };
-    let provider = provider.parse::<Provider>().ok();
-    if provider == Some(Provider::OpenCode) && offline_root.is_none() {
-        return crate::opencode::configure(home);
-    }
-    let Some((provider, layout)) =
-        provider.and_then(|provider| Some((provider, provider.layout(home)?)))
-    else {
-        return Err(usage());
-    };
+    let provider = provider.parse::<Provider>().map_err(|_| usage())?;
+    let layout = provider.layout(home);
 
     let Some(context) = preflight(provider, layout, offline_root, home)? else {
         return Ok(());
@@ -592,7 +584,6 @@ fn apply(context: &Context, plan: Plan, home: &Path) -> Result<(), Exit> {
         serde_json::to_value(Record {
             version: VERSION.into(),
             tag: context.tag.clone(),
-            broker: broker.into(),
             mcp_entry_sha256: context
                 .preferences
                 .setup
@@ -785,25 +776,22 @@ fn remove_owned_entry(
     }
 }
 
-/// Confirms native hooks and skills are recorded for the saved broker; OpenCode needs its opt-in record.
+/// Checks for a saved broker URL and a local native setup record.
 pub(crate) fn verify_native_setup(provider: Provider, home: &Path) -> Result<(), String> {
-    if provider.layout(home).is_none() {
-        return if crate::opencode::enabled(home) {
-            Ok(())
-        } else {
-            Err("OpenCode integration is not recorded for the saved broker; run alter-bridge config opencode".into())
-        };
-    }
     let preferences = config::preferences(home)?;
-    let record = preferences
+    if preferences.url.is_none() {
+        return Err("save a broker URL with alter-bridge connect device first".into());
+    }
+    if !preferences
         .setup
         .as_ref()
         .and_then(|setup| setup.get(provider.as_str()))
-        .ok_or("provider native setup is not installed; run alter-bridge config first")?;
-    if record.get("broker").and_then(Value::as_str) != preferences.url.as_deref() {
-        return Err(
-            "provider native setup records another broker; rerun alter-bridge config".into(),
-        );
+        .is_some_and(Value::is_object)
+    {
+        return Err(format!(
+            "provider native setup is not recorded; run alter-bridge config {}",
+            provider.as_str()
+        ));
     }
 
     Ok(())
@@ -1127,11 +1115,14 @@ fn merge_kimi_hooks(
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
-                entry
-                    .get("command")
-                    .and_then(Item::as_str)
-                    .is_some_and(|text| text.contains("alter-bridge") && text.contains(" hook "))
-                    .then_some(index)
+                (entry.get("event").and_then(Item::as_str) == Some(event)
+                    && entry
+                        .get("command")
+                        .and_then(Item::as_str)
+                        .is_some_and(|text| {
+                            text.contains("alter-bridge") && text.contains(" hook ")
+                        }))
+                .then_some(index)
             })
             .collect();
         if matching.len() > 1 {
@@ -1344,6 +1335,38 @@ mod tests {
     /// Returns the ownership digest the previous setup recorded for an entry.
     fn owned(entry: &Value) -> String {
         digest(&serde_json::to_vec(entry).unwrap())
+    }
+
+    #[test]
+    fn kimi_lifecycle_hooks_are_added_independently_and_idempotently() {
+        let existing = br#"# keep me
+[[hooks]]
+event = "SessionStart"
+matcher = "startup|resume"
+command = "cumaru hooks session --kimi"
+
+[[hooks]]
+event = "UserPromptSubmit"
+command = "cumaru hooks prompt --kimi"
+"#;
+        let template = include_bytes!("../../../native-assets/kimi-hooks.toml");
+        let command = |register: bool| {
+            format!(
+                "/opt/homebrew/bin/alter-bridge hook kimi{}",
+                if register { " --register-only" } else { "" }
+            )
+        };
+
+        let merged = merge_kimi_hooks(Some(existing), template, &command).unwrap();
+        let remerged = merge_kimi_hooks(Some(&merged), template, &command).unwrap();
+        let text = String::from_utf8(merged).unwrap();
+
+        assert_eq!(remerged, text.as_bytes());
+        assert!(text.contains("# keep me"));
+        assert!(text.contains("cumaru hooks session --kimi"));
+        assert!(text.contains("cumaru hooks prompt --kimi"));
+        assert_eq!(text.matches("event = \"SessionStart\"").count(), 2);
+        assert_eq!(text.matches("event = \"UserPromptSubmit\"").count(), 2);
     }
 
     #[test]

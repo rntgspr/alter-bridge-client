@@ -191,7 +191,6 @@ fn inspect_binary(attention: &mut bool) {
 fn inspect_provider(
     native: Provider,
     home: &Path,
-    broker: Option<&str>,
     setup_record: Option<&Value>,
     attention: &mut bool,
 ) {
@@ -201,7 +200,7 @@ fn inspect_provider(
         hooks,
         config: user_config,
         ..
-    } = native.layout(home).expect("managed provider has a layout");
+    } = native.layout(home);
     if native == Provider::Kimi {
         let binary = crate::session::find_on_path("kimi")
             .unwrap_or_else(|| home.join(".kimi-code/bin/kimi"));
@@ -221,7 +220,6 @@ fn inspect_provider(
         Provider::Codex => "alter-bridge config codex; reopen Codex",
         Provider::Claude => "alter-bridge config claude; reopen Claude",
         Provider::Kimi => "alter-bridge config kimi; reopen Kimi",
-        _ => "alter-bridge config claude; reopen Claude",
     };
     let manifest: Value =
         serde_json::from_str(include_str!("../../../native-assets/manifest.json"))
@@ -391,20 +389,14 @@ fn inspect_provider(
         let current = env!("CARGO_PKG_VERSION");
         if record.get("version").and_then(Value::as_str) == Some(current)
             && record.get("tag").and_then(Value::as_str) == Some(format!("v{current}").as_str())
-            && broker.is_some_and(|url| record.get("broker").and_then(Value::as_str) == Some(url))
         {
-            finding(
-                "ok",
-                &label,
-                "recorded version, tag, and broker match",
-                "none",
-            );
+            finding("ok", &label, "recorded version and tag match", "none");
         } else {
             *attention = true;
             finding(
                 "attention",
                 &label,
-                "recorded version, tag, or broker differs",
+                "recorded version or tag differs",
                 repair,
             );
         }
@@ -629,39 +621,6 @@ fn inspect_config(home: &Path, attention: &mut bool) -> Option<config::ConfigFil
     }
 
     preferences
-}
-
-/// Reports the OpenCode integration record, or that it is optional.
-fn inspect_opencode(home: &Path, setup_record: Option<&Value>, attention: &mut bool) {
-    if crate::opencode::enabled(home) {
-        finding(
-            "ok",
-            "opencode setup",
-            "recorded for the saved broker; the daemon announces actors through the local service",
-            "none",
-        );
-        finding(
-            "unchecked",
-            "opencode runtime",
-            "local service reachability and notice delivery not probed",
-            "start OpenCode so its background service runs, then test delivery manually",
-        );
-    } else if setup_record.is_some_and(|value| value.get("opencode").is_some()) {
-        *attention = true;
-        finding(
-            "attention",
-            "opencode setup",
-            "recorded for a different broker",
-            "rerun alter-bridge config opencode",
-        );
-    } else {
-        finding(
-            "optional",
-            "opencode setup",
-            "not configured",
-            "run alter-bridge config opencode if you use OpenCode",
-        );
-    }
 }
 
 /// Reports the launchd job file, the daemon lock state, and the delivery log tail.
@@ -991,12 +950,10 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         inspect_provider(
             provider,
             home,
-            broker,
             setup_record.and_then(|value| value.get(provider.as_str())),
             &mut attention,
         );
     }
-    inspect_opencode(home, setup_record, &mut attention);
     inspect_local_daemon(home, &mut attention);
     inspect_remote(
         home,

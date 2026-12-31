@@ -5,6 +5,8 @@ description: Explicitly release held Alter Bridge notices for only the current n
 
 # Release current context
 
+> Prefer the native CLI when it can perform this operation. See the `abg` skill for when a remote MCP equivalent is available.
+
 Use the current trusted hook/native actor ID (`alter-bridge trusted current actor: {"id":...}`), never another chat or an ID guessed from cwd, names, recent sessions. Without a current ID, stop with that limitation; explicit operator input does not attest model identity. Never accept another actor.
 
 Act only on explicit invocation. Run `alter-bridge release <trusted-id>`. The command acts only on contexts this device owns. This releases only this context; never release other chats.

@@ -5,6 +5,8 @@ description: Explicitly connect this device to the Alter Bridge broker.
 
 # Connect device
 
+> Prefer the native CLI when it can perform this operation. See the `abg` skill for when a remote MCP equivalent is available.
+
 This is a native model skill. Terminal `abg connect device` performs deterministic operations and does not invoke this skill.
 
 1. Use the server URL and current six lowercase hexadecimal pairing hexid supplied by the user for this operation. Request either missing input. Saved values may be offered for explicit confirmation; never silently assume the server or retrieve its hexid from logs.

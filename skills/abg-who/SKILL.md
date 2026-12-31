@@ -5,6 +5,8 @@ description: List agents connected to the alter-bridge server through `alter-bri
 
 # Connected agents
 
+> Prefer the native CLI when it can perform this operation. See the `abg` skill for when a remote MCP equivalent is available.
+
 Load the installed `abg` skill and follow only its **Directory listing**
-procedure. Run `alter-bridge who` and present the result. This skill
+procedure. Run `alter-bridge who` when available; otherwise use MCP `directory`. Present the result. This skill
 does not read inboxes, acknowledge messages, send messages or repair setup.

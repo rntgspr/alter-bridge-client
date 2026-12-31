@@ -114,7 +114,7 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
         let enrolled = ipc::call(
             home,
             LocalCommand::Enroll {
-                server_url: url.clone(),
+                server_url: url,
                 code: code.into(),
                 device_id: device_id.clone(),
             },
@@ -143,31 +143,6 @@ pub(crate) fn run(args: &[String], home: &Path) -> Result<(), Exit> {
             _ => "active",
         };
         println!("device {device_id}: {state}");
-    }
-
-    let mut transaction = config::Transaction::open(home).map_err(Exit::Failure)?;
-    let mut moved = false;
-    for provider in Provider::MANAGED {
-        let record = transaction
-            .file
-            .setup
-            .as_mut()
-            .and_then(|setup| setup.get_mut(provider.as_str()))
-            .and_then(serde_json::Value::as_object_mut);
-        if let Some(record) = record.filter(|record| {
-            record.get("broker").and_then(serde_json::Value::as_str) != Some(url.as_str())
-        }) {
-            record.insert("broker".into(), url.clone().into());
-            moved = true;
-        }
-    }
-    if moved {
-        transaction.save().map_err(|error| {
-            Exit::Failure(format!(
-                "connect: credentials were saved, but the native setup record was not updated: {}",
-                error.message
-            ))
-        })?;
     }
 
     let deadline = Instant::now() + PRESENCE_WAIT;
@@ -203,7 +178,7 @@ fn owned_sessions(home: &Path) -> Result<Vec<alter_bridge_protocol::Author>, Exi
 
 /// Performs explicit operator/native context control; arguments do not attest model identity.
 pub(crate) fn context(args: &[String], home: &Path, leave: bool) -> Result<(), Exit> {
-    let usage = "usage: abg connect context --provider codex|claude|kimi|opencode --id <trusted-native-id> --name <friendly-name> [--type cli|app] [--status]\nabg connect context --type assistant --name <assistant-name> [--id <id>]\nabg disconnect context --id <trusted-native-id>\nUse the native connection skill for the current chat; explicit --id is operator input, not identity attestation.\n";
+    let usage = "usage: abg connect context --provider codex|claude|kimi --id <trusted-native-id> --name <friendly-name> [--type cli|app] [--status]\nabg connect context --type assistant --name <assistant-name> [--id <id>]\nabg disconnect context --id <trusted-native-id>\nUse the native connection skill for the current chat; explicit --id is operator input, not identity attestation.\n";
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         print!("{usage}");
         return Ok(());
@@ -381,7 +356,7 @@ fn join_assistant(
 
 /// Moves one owned binding to a new native ID by leaving the old one and then joining the new one.
 pub(crate) fn reconnect(args: &[String], home: &Path) -> Result<(), Exit> {
-    let usage = "usage: abg reconnect context --provider codex|claude|kimi|opencode --previous-id <old-native-id> --id <new-trusted-native-id> [--name <friendly-name>]\n       abg reconnect context --provider codex|claude|kimi|opencode --id <new-trusted-native-id> --name <friendly-name>\nMessages, rooms and cursors stay with the old ID; nothing is migrated.\n";
+    let usage = "usage: abg reconnect context --provider codex|claude|kimi --previous-id <old-native-id> --id <new-trusted-native-id> [--name <friendly-name>]\n       abg reconnect context --provider codex|claude|kimi --id <new-trusted-native-id> --name <friendly-name>\nMessages, rooms and cursors stay with the old ID; nothing is migrated.\n";
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
         print!("{usage}");
         return Ok(());

@@ -271,12 +271,5 @@ pub fn ring(home: &Path, ping: &Ping) -> Result<(), String> {
         session::Provider::Kimi => {
             crate::kimi::notify(home, &ping.to.id, &ping.notification_id, &notice)
         }
-        session::Provider::OpenCode => crate::opencode::synthetic(
-            home,
-            &ping.to.id,
-            &notice,
-            "alter-bridge notice",
-            ping.notice_kind == NoticeKind::Message,
-        ),
     }
 }

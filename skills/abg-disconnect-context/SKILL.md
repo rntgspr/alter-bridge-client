@@ -5,6 +5,8 @@ description: Explicitly leave Alter Bridge for only the current native chat.
 
 # Disconnect current context
 
+> Prefer the native CLI when it can perform this operation. See the `abg` skill for when a remote MCP equivalent is available.
+
 Use the current trusted hook/native actor ID, never another chat or an ID guessed from cwd, names, recent sessions. Without a current ID, stop with that limitation; explicit operator input does not attest model identity.
 
 A successful leave also removes every local peer trust entry of this actor; no peer notice is needed.

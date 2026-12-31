@@ -35,12 +35,19 @@ binding owned by this device directly, writes nothing to the broker and carries
 no body. Recipients see a metadata-only probe notice with no reply expected.
 
 After a native chat restart or clear issues a new session ID, run
-`abg reconnect context --provider <codex|claude|kimi|opencode> --previous-id <old-id> --id <new-id> [--name <friendly-name>]`
+`abg reconnect context --provider <codex|claude|kimi> --previous-id <old-id> --id <new-id> [--name <friendly-name>]`
 (or the `abg-reconnect-context` skill). It refuses identical IDs and an old ID
 that is not an owned binding of this device, leaves the old binding, then joins
 the new ID with the old name unless `--name` is given. Leave and join outcomes
 are reported separately; a failed join prints "old left, new not joined" and the
 retry command. Messages, rooms and cursors stay with the old ID.
+
+## OpenCode V2 chats
+
+Use the broker's [remote MCP connector](https://opencode.ai/docs/mcp-servers#remote)
+when the broker supports MCP device provisioning and message tools. The native
+CLI and daemon procedures above do not apply to OpenCode. Automatic wake-up via
+remote MCP remains unverified.
 
 ## Kimi Code chats
 
